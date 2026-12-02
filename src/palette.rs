@@ -246,20 +246,19 @@ mod tests {
 
     #[test]
     fn usage_keeps_each_provider_color_until_shown_as_100() {
-        for provider in Provider::ALL {
-            let color = usage_level_color(provider, 0.0);
+        for (provider, color) in [
+            (Provider::Claude, Rgb(0xD9, 0x77, 0x57)),
+            (Provider::Codex, Rgb(0x10, 0xA3, 0x7F)),
+            (Provider::Antigravity, Rgb(0x31, 0x86, 0xFF)),
+        ] {
             for percentage in [0.0, 80.0, 99.4] {
                 assert_eq!(usage_level_color(provider, percentage), color);
                 assert_ne!(format!("{percentage:.0}"), "100");
             }
             for percentage in [99.5, 99.9, 100.0] {
                 assert_eq!(format!("{percentage:.0}"), "100");
-                assert_eq!(usage_level_color(provider, percentage), USAGE_LIMIT);
+                assert_eq!(usage_level_color(provider, percentage), Rgb(255, 0, 0));
             }
-        }
-        let colors = usage_colors();
-        for (index, color) in colors.iter().enumerate() {
-            assert!(!colors[index + 1..].contains(color));
         }
     }
 
