@@ -3,7 +3,7 @@ mod drawing;
 mod layout;
 mod resets;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
@@ -77,6 +77,15 @@ const MENU_START_WITH_WINDOWS: usize = MENU_APPEARANCE_ERROR + 1;
 const MENU_SHOW_IN_TRAY: usize = MENU_START_WITH_WINDOWS + 1;
 const MENU_AUTO_UPDATE: usize = MENU_SHOW_IN_TRAY + 1;
 const MENU_CHECK_UPDATES: usize = MENU_AUTO_UPDATE + 1;
+/// Polls the update line while the Settings menu is open.
+const MENU_TIMER: usize = 2;
+
+thread_local! {
+    /// The update line the open Settings menu shows, while it is open.
+    static SHOWN_UPDATE_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Set when MENU_TIMER closed the menu to show a new update line.
+    static MENU_REFRESHED: Cell<bool> = const { Cell::new(false) };
+}
 
 #[derive(Clone, Copy)]
 struct DashboardMetrics {
@@ -365,6 +374,16 @@ unsafe extern "system" fn dashboard_proc(
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 };
+            } else if wparam.0 == MENU_TIMER {
+                let stale = SHOWN_UPDATE_LABEL.with_borrow(|shown| {
+                    shown
+                        .as_ref()
+                        .is_some_and(|shown| *shown != update::menu_label().0)
+                });
+                // The menu reopens with the new line; see show_settings_menu.
+                if stale && unsafe { EndMenu() }.is_ok() {
+                    MENU_REFRESHED.set(true);
+                }
             }
             LRESULT(0)
         }
@@ -400,7 +419,19 @@ unsafe extern "system" fn dashboard_proc(
     }
 }
 
+/// Opens the Settings menu at the cursor. It reopens in place after "Check
+/// for updates..." and whenever the update line changes, so only a click
+/// elsewhere or another item closes it.
 fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.map_err(|_| "Cursor position unavailable.".to_string())?;
+    while settings_menu_once(hwnd, state, point)? {}
+    Ok(())
+}
+
+/// Shows the Settings menu once and applies the choice. Returns whether the
+/// menu should open again.
+fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<bool, String> {
     let loaded = Settings::load();
     let mut settings = loaded.clone().unwrap_or_default();
     let menu = unsafe { CreatePopupMenu() }.map_err(|_| "Could not open Settings.".to_string())?;
@@ -457,6 +488,7 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
         }
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.ok();
         let (update_label, update_enabled) = update::menu_label();
+        let shown_label = update_label.clone();
         let update_label = crate::wide(update_label);
         let flags = if update_enabled {
             MF_STRING
@@ -493,9 +525,8 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
             )
         }
         .map_err(|_| "Could not build Settings menu.".to_string())?;
-        let mut point = POINT::default();
-        unsafe { GetCursorPos(&mut point) }
-            .map_err(|_| "Cursor position unavailable.".to_string())?;
+        SHOWN_UPDATE_LABEL.set(Some(shown_label));
+        unsafe { SetTimer(Some(hwnd), MENU_TIMER, 250, None) };
         let selected = unsafe {
             TrackPopupMenu(
                 menu,
@@ -508,6 +539,16 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
             )
         }
         .0 as usize;
+        unsafe { KillTimer(Some(hwnd), MENU_TIMER) }.ok();
+        SHOWN_UPDATE_LABEL.take();
+        let refreshed = MENU_REFRESHED.replace(false);
+        if selected == 0 {
+            // Reopen only after MENU_TIMER closed it while the dashboard is
+            // still in front, not after a click elsewhere or Esc.
+            let in_front =
+                unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd };
+            return Ok(refreshed && in_front);
+        }
         if (MENU_SOURCE_BASE..MENU_ADVANCED_SETTINGS).contains(&selected) {
             let choice = selected - MENU_SOURCE_BASE;
             let provider_index = choice / Source::ALL.len();
@@ -526,6 +567,7 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
             if let Some(tray) = state.tray_window() {
                 update::menu_clicked(tray);
             }
+            return Ok(true);
         } else if selected == MENU_APPEARANCE_ERROR {
             if let Err(error) = &settings.appearance {
                 return Err(format!(
@@ -547,7 +589,7 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
                 .spawn()
                 .map_err(|_| "Could not open config.json in Notepad.".to_string())?;
         }
-        Ok(())
+        Ok(false)
     })();
     unsafe { DestroyMenu(menu) }.ok();
     result
