@@ -455,6 +455,7 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
             unsafe { AppendMenuW(menu, flags, id, label) }
                 .map_err(|_| "Could not build Settings menu.".to_string())?;
         }
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.ok();
         let (update_label, update_enabled) = update::menu_label();
         let update_label = crate::wide(update_label);
         let flags = if update_enabled {
