@@ -45,7 +45,7 @@ impl<'a> CardLayout<'a> {
     pub fn new(snapshot: &'a ProviderSnapshot) -> Self {
         let mut rows = Vec::new();
         // Codex shows Reset while availability is unknown; Claude only when it has
-        // credits. Neither shows it while refreshes are rate-limited.
+        // credits; Antigravity never. None shows it while refreshes are rate-limited.
         let has_resets = snapshot.retry_at_unix.is_none()
             && match snapshot.provider {
                 Provider::Codex => snapshot
@@ -56,6 +56,7 @@ impl<'a> CardLayout<'a> {
                     .reset_credits
                     .as_ref()
                     .is_some_and(|credits| credits.available_count != 0),
+                Provider::Antigravity => false,
             };
         if has_resets {
             rows.push(CardRow::Resets);

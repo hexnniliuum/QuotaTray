@@ -4,16 +4,18 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub enum Provider {
     Claude,
     Codex,
+    Antigravity,
 }
 
 impl Provider {
-    pub const ALL: [Self; 2] = [Self::Claude, Self::Codex];
+    pub const ALL: [Self; 3] = [Self::Claude, Self::Codex, Self::Antigravity];
     pub const COUNT: usize = Self::ALL.len();
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
         }
     }
 
@@ -21,13 +23,20 @@ impl Provider {
         match self {
             Self::Claude => "claude",
             Self::Codex => "codex",
+            Self::Antigravity => "antigravity",
         }
+    }
+
+    /// Antigravity has no public status page, so its status is not shown.
+    pub fn has_status_page(self) -> bool {
+        self != Self::Antigravity
     }
 
     pub const fn index(self) -> usize {
         match self {
             Self::Claude => 0,
             Self::Codex => 1,
+            Self::Antigravity => 2,
         }
     }
 }

@@ -13,7 +13,7 @@ use crate::model::{
     Provider, ProviderSnapshot, ResetCredit, ResetCredits, ResetOutcome, UsageWindow, now_unix,
     parse_rfc3339_unix,
 };
-use crate::process::ManagedChild;
+use crate::process::{self, ManagedChild};
 use crate::settings::{ProviderSettings, Source, try_sources};
 use crate::wsl;
 
@@ -42,23 +42,6 @@ pub fn refresh(config: &ProviderSettings) -> Result<ProviderSnapshot, String> {
     })
 }
 
-fn windows_command() -> Command {
-    if let Some(path) = std::env::var_os("PATH") {
-        for directory in std::env::split_paths(&path) {
-            if !directory.is_absolute() {
-                continue;
-            }
-            for name in ["codex.exe", "codex.cmd"] {
-                let candidate = directory.join(name);
-                if candidate.is_file() {
-                    return Command::new(candidate);
-                }
-            }
-        }
-    }
-    Command::new("codex")
-}
-
 fn live_or_sessions(
     live: impl FnOnce() -> Result<ProviderSnapshot, String>,
     sessions: impl FnOnce() -> Result<ProviderSnapshot, String>,
@@ -74,7 +57,7 @@ fn source_command(config: &ProviderSettings, source: Source) -> Result<Command, 
     if source == Source::Wsl {
         Ok(wsl::codex_command(config))
     } else {
-        let mut command = windows_command();
+        let mut command = process::windows_command("codex");
         command.env("CODEX_HOME", config.windows_dir(Provider::Codex)?);
         Ok(command)
     }

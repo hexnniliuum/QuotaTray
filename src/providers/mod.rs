@@ -1,3 +1,4 @@
+pub mod antigravity;
 pub mod claude;
 pub mod codex;
 
@@ -15,5 +16,6 @@ pub fn refresh(provider: Provider, config: &ProviderSettings) -> Result<Provider
     match provider {
         Provider::Claude => claude::refresh(config),
         Provider::Codex => codex::refresh(config),
+        Provider::Antigravity => antigravity::refresh(config),
     }
 }

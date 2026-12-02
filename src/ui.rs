@@ -29,7 +29,7 @@ use crate::model::{
     ExtraUsageBudget, Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, UsageWindow,
     format_countdown, now_unix,
 };
-use crate::palette::{self, Rgb, TrayTheme, UsageColors, blend};
+use crate::palette::{self, Rgb, TrayTheme, blend};
 use crate::pulse::{self, Frame, Trace};
 use crate::settings::{self, Settings, Source};
 use crate::tray_promotion;
@@ -115,8 +115,21 @@ impl DashboardMetrics {
     }
 
     fn provider_toggle_rect(self, provider: Provider, layout: Layout) -> RECT {
-        let left = CONTENT_LEFT + provider.index() as i32 * 62;
-        layout.rect(left, self.footer_top + 4, left + 56, self.footer_top + 28)
+        let width = |provider: Provider| match provider {
+            Provider::Antigravity => 76,
+            _ => 56,
+        };
+        let left = CONTENT_LEFT
+            + Provider::ALL[..provider.index()]
+                .iter()
+                .map(|&previous| width(previous) + 6)
+                .sum::<i32>();
+        layout.rect(
+            left,
+            self.footer_top + 4,
+            left + width(provider),
+            self.footer_top + 28,
+        )
     }
 
     fn settings_rect(self, layout: Layout) -> RECT {
@@ -220,14 +233,14 @@ unsafe extern "system" fn tray_proc(
         WM_USAGE_UPDATED => {
             if let Some(state) = state_from_window(hwnd) {
                 unsafe { update_tray_icons(hwnd, state) };
-                let generation = state.refresh_generation.load(Ordering::Relaxed);
+                let (generation, scope) = state.refresh_pulse();
                 if let Some(dashboard) = state.dashboard_window() {
                     unsafe {
                         if let Some(window) = window_state(dashboard) {
                             window
                                 .animation
                                 .borrow_mut()
-                                .on_refresh(dashboard, generation);
+                                .on_refresh(dashboard, generation, scope);
                         }
                         resize_dashboard_to_content(dashboard, state);
                         let _ = InvalidateRect(Some(dashboard), None, false);
@@ -518,9 +531,7 @@ fn attach_window_state(hwnd: HWND, lparam: LPARAM) {
     let shared = unsafe { &*(create.lpCreateParams as *const Arc<SharedState>) };
     let state = Box::new(WindowState {
         shared: shared.clone(),
-        animation: RefCell::new(DashboardAnimation::new(
-            shared.refresh_generation.load(Ordering::Relaxed),
-        )),
+        animation: RefCell::new(DashboardAnimation::new(shared.refresh_pulse().0)),
     });
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize) };
 }
@@ -551,7 +562,6 @@ unsafe fn update_tray_icons(hwnd: HWND, state: &SharedState) {
             let (icon, tooltip) = create_usage_icon_and_tip(
                 state.snapshot(provider),
                 state.service_status(provider),
-                state.usage_colors(provider),
                 state.tray_theme(),
             );
             let data = notification_data(hwnd, index as u32 + 1, icon, &tooltip);
@@ -619,7 +629,6 @@ fn notification_data(hwnd: HWND, id: u32, icon: HICON, tooltip: &str) -> NOTIFYI
 fn create_usage_icon_and_tip(
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
-    colors: UsageColors,
     theme: TrayTheme,
 ) -> (HICON, String) {
     let now = now_unix();
@@ -628,23 +637,21 @@ fn create_usage_icon_and_tip(
         .map(|window| format!("{:.0}", window.used_percent))
         .unwrap_or_else(|| "--".to_string());
     let color = displayed
-        .map(|window| theme.usage_color(colors.at(window.used_percent)))
+        .map(|window| theme.usage_color(palette::usage_level_color(window.used_percent)))
         .unwrap_or(theme.track());
+    let mut heading = snapshot.provider.name().to_string();
+    if snapshot.provider.has_status_page() {
+        heading = format!("{heading} · {}", service_status.label());
+    }
     let tooltip = if let Some(window) = displayed {
         format!(
-            "{} · {} · {} {:.0}% · {}",
-            snapshot.provider.name(),
-            service_status.label(),
+            "{heading} · {} {:.0}% · {}",
             window.label,
             window.used_percent,
             format_countdown(window.resets_at_unix, now)
         )
     } else {
-        format!(
-            "{} · {} · usage unavailable",
-            snapshot.provider.name(),
-            service_status.label()
-        )
+        format!("{heading} · usage unavailable")
     };
     (
         create_circle_icon(
@@ -1002,8 +1009,19 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
         layout,
     );
 
-    let mut cursor = PulseCursor {
-        clock: window_state(hwnd).and_then(|window| window.animation.borrow().frame()),
+    let clocks = window_state(hwnd)
+        .map(|window| window.animation.borrow().frames())
+        .unwrap_or_default();
+    let mut cursors: Vec<_> = clocks
+        .into_iter()
+        .map(|clock| PulseCursor {
+            clock: Some(clock),
+            next_bar: 0,
+            animating: false,
+        })
+        .collect();
+    let mut idle = PulseCursor {
+        clock: None,
         next_bar: 0,
         animating: false,
     };
@@ -1011,14 +1029,18 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
         if !state.is_provider_visible(provider) {
             continue;
         }
+        let bit = 1 << provider.index();
+        let cursor = cursors
+            .iter_mut()
+            .find(|cursor| cursor.clock.is_some_and(|clock| clock.scope & bit != 0))
+            .unwrap_or(&mut idle);
         paint_provider(
             dc,
             state.snapshot(provider),
             state.service_status(provider),
-            state.usage_colors(provider),
             metrics.provider_top(provider),
             layout,
-            &mut cursor,
+            cursor,
         );
     }
 
@@ -1046,14 +1068,13 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
-    cursor.animating
+    cursors.iter().any(|cursor| cursor.animating)
 }
 
 fn paint_provider(
     dc: HDC,
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
-    colors: UsageColors,
     top: i32,
     layout: Layout,
     cursor: &mut PulseCursor,
@@ -1082,24 +1103,26 @@ fn paint_provider(
         layout.colors().text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
-    let dot_left = CARD_LEFT + name_width + 8;
-    let dot_top = header_top + (CARD_HEADER_HEIGHT - 8) / 2 - 3;
-    fill_ellipse(
-        dc,
-        layout.rect(dot_left, dot_top, dot_left + 6, dot_top + 6),
-        layout
-            .theme
-            .dashboard_usage_color(palette::service_status_color(service_status.level)),
-    );
-    draw_text(
-        dc,
-        layout,
-        header_rect(dot_left + 11, 250),
-        service_status.label(),
-        Font::regular(11),
-        layout.colors().muted_text,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-    );
+    if snapshot.provider.has_status_page() {
+        let dot_left = CARD_LEFT + name_width + 8;
+        let dot_top = header_top + (CARD_HEADER_HEIGHT - 8) / 2 - 3;
+        fill_ellipse(
+            dc,
+            layout.rect(dot_left, dot_top, dot_left + 6, dot_top + 6),
+            layout
+                .theme
+                .dashboard_usage_color(palette::service_status_color(service_status.level)),
+        );
+        draw_text(
+            dc,
+            layout,
+            header_rect(dot_left + 11, 250),
+            service_status.label(),
+            Font::regular(11),
+            layout.colors().muted_text,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
     if !snapshot.shows_history_row() {
         draw_text(
             dc,
@@ -1124,10 +1147,8 @@ fn paint_provider(
                 layout.colors().dim_text,
                 DT_LEFT | DT_SINGLELINE,
             ),
-            CardRow::Window(window) => {
-                paint_window_row(dc, colors, window, row_top, layout, cursor)
-            }
-            CardRow::Models(windows) => paint_model_pills(dc, colors, windows, row_top, layout),
+            CardRow::Window(window) => paint_window_row(dc, window, row_top, layout, cursor),
+            CardRow::Models(windows) => paint_model_pills(dc, windows, row_top, layout),
             CardRow::ExtraUsage(budget) => paint_extra_usage(dc, budget, row_top, layout),
             CardRow::Resets => {
                 let label = reset_label(&snapshot);
@@ -1188,7 +1209,6 @@ fn paint_provider(
 /// the percentage, and the time until reset.
 fn paint_window_row(
     dc: HDC,
-    colors: UsageColors,
     window: &UsageWindow,
     top: i32,
     layout: Layout,
@@ -1202,7 +1222,9 @@ fn paint_window_row(
     } else {
         "Expired window"
     };
-    let color = layout.theme.dashboard_usage_color(colors.at(percentage));
+    let color = layout
+        .theme
+        .dashboard_usage_color(palette::usage_level_color(percentage));
     draw_text(
         dc,
         layout,
@@ -1317,13 +1339,7 @@ fn paint_trace(
     );
 }
 
-fn paint_model_pills(
-    dc: HDC,
-    colors: UsageColors,
-    windows: &[UsageWindow],
-    top: i32,
-    layout: Layout,
-) {
+fn paint_model_pills(dc: HDC, windows: &[UsageWindow], top: i32, layout: Layout) {
     let now = now_unix();
     let mut left = CARD_LEFT;
     for window in windows {
@@ -1346,7 +1362,9 @@ fn paint_model_pills(
             layout.colors().soft_text,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
-        let color = layout.theme.dashboard_usage_color(colors.at(percentage));
+        let color = layout
+            .theme
+            .dashboard_usage_color(palette::usage_level_color(percentage));
         paint_meter(
             dc,
             layout.rect(left + 4, top + 24, right - 4, top + 26),
@@ -1542,7 +1560,7 @@ mod tests {
     #[test]
     fn light_tray_uses_light_background_and_track_without_changing_ring_or_transparency() {
         let theme = TrayTheme::Light;
-        let color = theme.usage_color(UsageColors::for_provider(Provider::Codex).normal);
+        let color = theme.usage_color(palette::USAGE);
         for status in [
             ServiceStatusLevel::Operational,
             ServiceStatusLevel::MajorOutage,

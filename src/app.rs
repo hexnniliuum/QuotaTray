@@ -1,13 +1,13 @@
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::model::{Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, now_unix};
-use crate::palette::{TrayTheme, UsageColors};
+use crate::palette::TrayTheme;
 use crate::settings::{Appearance, ProviderSettings, Settings};
 use crate::{diagnostics, providers, service_status, visibility};
 
@@ -20,6 +20,8 @@ const ERROR_DISPLAY: Duration = Duration::from_secs(10);
 pub enum RefreshCommand {
     RefreshAll,
     RefreshUsage,
+    /// Status and usage of one provider that was just shown.
+    RefreshShown(Provider),
     Quit,
 }
 
@@ -33,9 +35,11 @@ pub struct SharedState {
     pub refreshing: AtomicBool,
     visible_providers: AtomicU8,
     pub icon_handles: Mutex<[Option<isize>; Provider::COUNT]>,
-    /// Counts refreshes as they start, so the UI can tell a new one from the
-    /// one it already animated even when update messages coalesce.
-    pub refresh_generation: AtomicU64,
+    /// The latest refresh as `count << 8 | scope`, written in one store so the
+    /// UI never pairs a count with another refresh's scope. The count tells a
+    /// new refresh from the one already animated; the scope bits name the
+    /// providers whose cards animate.
+    refresh_pulse: AtomicU64,
     /// Counts usage failures per provider so a timer hides only its own error.
     error_serials: [AtomicU64; Provider::COUNT],
 }
@@ -45,10 +49,7 @@ impl SharedState {
         let (refresh_tx, refresh_rx) = mpsc::channel();
         let settings = Settings::load().unwrap_or_default();
         let state = Arc::new(Self {
-            snapshots: Mutex::new([
-                ProviderSnapshot::empty(Provider::Claude),
-                ProviderSnapshot::empty(Provider::Codex),
-            ]),
+            snapshots: Mutex::new(Provider::ALL.map(ProviderSnapshot::empty)),
             service_statuses: Mutex::new(std::array::from_fn(|_| {
                 ServiceStatus::new(ServiceStatusLevel::Unavailable)
             })),
@@ -59,7 +60,7 @@ impl SharedState {
             refreshing: AtomicBool::new(false),
             visible_providers: AtomicU8::new(visibility::load()),
             icon_handles: Mutex::new([None; Provider::COUNT]),
-            refresh_generation: AtomicU64::new(0),
+            refresh_pulse: AtomicU64::new(0),
             error_serials: std::array::from_fn(|_| AtomicU64::new(0)),
         });
         (state, refresh_rx)
@@ -90,10 +91,6 @@ impl SharedState {
         self.service_statuses.lock().unwrap()[provider.index()].clone()
     }
 
-    pub fn usage_colors(&self, provider: Provider) -> UsageColors {
-        self.appearance.lock().unwrap().colors[provider.index()]
-    }
-
     pub fn tray_theme(&self) -> TrayTheme {
         self.appearance.lock().unwrap().tray_theme
     }
@@ -120,6 +117,12 @@ impl SharedState {
         let _ = self.refresh_tx.send(RefreshCommand::RefreshUsage);
     }
 
+    /// The latest refresh's count and the provider bits its pulse animates.
+    pub fn refresh_pulse(&self) -> (u64, u8) {
+        let pulse = self.refresh_pulse.load(Ordering::Relaxed);
+        (pulse >> 8, pulse as u8)
+    }
+
     pub fn request_quit(&self) {
         let _ = self.refresh_tx.send(RefreshCommand::Quit);
     }
@@ -139,13 +142,20 @@ impl SharedState {
         if let Err(error) = visibility::save(next) {
             diagnostics::event("WARN", &error);
         }
+        // Hidden providers are not refreshed, so a shown one may be stale.
+        if next & bit != 0 {
+            let _ = self.refresh_tx.send(RefreshCommand::RefreshShown(provider));
+        }
         true
     }
 
+    /// `scheduled` is the next full refresh when one is already planned;
+    /// otherwise it follows this one by the refresh interval.
     fn refresh_usage(
         self: &Arc<Self>,
         provider: Provider,
         previous_config: &mut Option<ProviderSettings>,
+        scheduled: Option<Instant>,
     ) {
         diagnostics::event("INFO", &format!("refreshing {} usage", provider.name()));
         let result = self.read_usage(provider, previous_config);
@@ -153,7 +163,10 @@ impl SharedState {
         let target = &mut snapshots[provider.index()];
         let had_error = target.error.take();
         let was_saved = target.from_session_history;
-        apply_usage(target, result, now_unix());
+        let until_next = scheduled.map_or(REFRESH_INTERVAL, |at| {
+            at.saturating_duration_since(Instant::now())
+        });
+        apply_usage(target, result, now_unix() + until_next.as_secs() as i64);
         match &target.error {
             Some(error) if had_error.as_ref() != Some(error) => diagnostics::event(
                 "WARN",
@@ -215,6 +228,16 @@ impl SharedState {
         Err("Source settings changed. Refreshing the selected source.".into())
     }
 
+    /// Points every rate-limit countdown at the next full refresh, which
+    /// retries every visible provider.
+    fn reschedule_retries(&self, next_refresh_unix: i64) {
+        for snapshot in self.snapshots.lock().unwrap().iter_mut() {
+            if snapshot.retry_at_unix.is_some() {
+                snapshot.retry_at_unix = Some(next_refresh_unix);
+            }
+        }
+    }
+
     fn clear_snapshot(&self, provider: Provider) {
         self.snapshots.lock().unwrap()[provider.index()] = ProviderSnapshot::empty(provider);
         self.notify_ui();
@@ -259,8 +282,12 @@ impl SharedState {
 
 /// Puts one refresh result on a card. Saved usage, which carries the live
 /// failure in `error`, replaces only data that is no newer. A failure keeps
-/// the card's usage, and a rate limit notes when the next refresh runs.
-fn apply_usage(target: &mut ProviderSnapshot, result: Result<ProviderSnapshot, String>, now: i64) {
+/// the card's usage, and a rate limit notes `next_refresh_unix`.
+fn apply_usage(
+    target: &mut ProviderSnapshot,
+    result: Result<ProviderSnapshot, String>,
+    next_refresh_unix: i64,
+) {
     let (snapshot, error) = match result {
         Ok(mut snapshot) => {
             let error = snapshot.error.take();
@@ -274,8 +301,7 @@ fn apply_usage(target: &mut ProviderSnapshot, result: Result<ProviderSnapshot, S
         *target = snapshot;
     }
     if let Some(error) = error {
-        target.retry_at_unix =
-            providers::is_rate_limited(&error).then(|| now + REFRESH_INTERVAL.as_secs() as i64);
+        target.retry_at_unix = providers::is_rate_limited(&error).then_some(next_refresh_unix);
         target.record_error(error);
     }
 }
@@ -289,23 +315,35 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
     thread::Builder::new()
         .name("usage-refresh".to_string())
         .spawn(move || {
-            let mut previous_config: [Option<ProviderSettings>; Provider::COUNT] = [None, None];
+            let mut previous_config: [Option<ProviderSettings>; Provider::COUNT] =
+                std::array::from_fn(|_| None);
             let mut appearance_error = None;
             let mut command = RefreshCommand::RefreshAll;
+            let mut refresh_count: u64 = 0;
+            let mut next_scheduled = Instant::now();
             loop {
-                let refresh_status = match command {
-                    RefreshCommand::RefreshAll => true,
-                    RefreshCommand::RefreshUsage => false,
+                let (refresh_status, only) = match command {
+                    RefreshCommand::RefreshAll => (true, None),
+                    RefreshCommand::RefreshUsage => (false, None),
+                    RefreshCommand::RefreshShown(provider) => (true, Some(provider)),
                     RefreshCommand::Quit => break,
                 };
-                let kind = if refresh_status {
-                    "status and usage"
-                } else {
-                    "usage-only"
+                let kind = match (refresh_status, only) {
+                    (_, Some(provider)) => provider.name(),
+                    (true, None) => "status and usage",
+                    (false, None) => "usage-only",
                 };
                 diagnostics::event("INFO", &format!("{kind} refresh started"));
-                state.refresh_generation.fetch_add(1, Ordering::Relaxed);
-                state.refreshing.store(true, Ordering::Relaxed);
+                refresh_count += 1;
+                let scope = only.map_or(
+                    state.visible_providers.load(Ordering::Relaxed),
+                    |provider| 1 << provider.index(),
+                );
+                state
+                    .refresh_pulse
+                    .store((refresh_count << 8) | u64::from(scope), Ordering::Relaxed);
+                // A shown card's refresh animates only that card, not the button.
+                state.refreshing.store(only.is_none(), Ordering::Relaxed);
                 let mut appearance = state.appearance.lock().unwrap();
                 if let Ok(settings) = Settings::load() {
                     match settings.appearance {
@@ -324,20 +362,47 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 drop(appearance);
                 state.notify_ui();
                 for provider in Provider::ALL {
-                    if refresh_status {
+                    if !state.is_provider_visible(provider)
+                        || only.is_some_and(|only| only != provider)
+                    {
+                        continue;
+                    }
+                    if refresh_status && provider.has_status_page() {
                         state.refresh_service_status(provider);
                     }
-                    state.refresh_usage(provider, &mut previous_config[provider.index()]);
+                    // The card may have been hidden while its status loaded.
+                    if !state.is_provider_visible(provider) {
+                        continue;
+                    }
+                    state.refresh_usage(
+                        provider,
+                        &mut previous_config[provider.index()],
+                        only.map(|_| next_scheduled),
+                    );
+                }
+                // A shown card's refresh keeps the other providers' schedule.
+                if only.is_none() {
+                    next_scheduled = Instant::now() + REFRESH_INTERVAL;
+                    state.reschedule_retries(now_unix() + REFRESH_INTERVAL.as_secs() as i64);
                 }
                 state.refreshing.store(false, Ordering::Relaxed);
                 state.notify_ui();
                 diagnostics::event("INFO", &format!("{kind} refresh finished"));
 
-                command = match receiver.recv_timeout(REFRESH_INTERVAL) {
+                command = match receiver
+                    .recv_timeout(next_scheduled.saturating_duration_since(Instant::now()))
+                {
                     Ok(command) => command,
                     Err(mpsc::RecvTimeoutError::Timeout) => RefreshCommand::RefreshAll,
                     Err(mpsc::RecvTimeoutError::Disconnected) => RefreshCommand::Quit,
                 };
+                // Queued shown-card refreshes never hold back a due full refresh,
+                // which covers the shown card too.
+                if matches!(command, RefreshCommand::RefreshShown(_))
+                    && Instant::now() >= next_scheduled
+                {
+                    command = RefreshCommand::RefreshAll;
+                }
             }
             diagnostics::event("INFO", "usage refresh worker stopped");
         })
@@ -363,12 +428,12 @@ mod tests {
     #[test]
     fn rate_limit_without_saved_usage_notes_the_retry() {
         let mut card = ProviderSnapshot::empty(Provider::Claude);
-        apply_usage(&mut card, Err(RATE_LIMITED.into()), 1_000);
+        apply_usage(&mut card, Err(RATE_LIMITED.into()), 1_300);
         assert_eq!(card.retry_at_unix, Some(1_300));
         assert_eq!(card.visible_error(), Some(RATE_LIMITED));
         assert!(card.weekly.is_none());
 
-        apply_usage(&mut card, Ok(usage(1_300, false, None)), 1_300);
+        apply_usage(&mut card, Ok(usage(1_300, false, None)), 1_600);
         assert_eq!(card.retry_at_unix, None);
         assert_eq!(card.error, None);
         assert_eq!(card.last_updated_unix, Some(1_300));
@@ -377,14 +442,14 @@ mod tests {
     #[test]
     fn saved_usage_fills_the_card_but_never_replaces_newer_data() {
         let mut card = ProviderSnapshot::empty(Provider::Claude);
-        apply_usage(&mut card, Ok(usage(900, true, Some(RATE_LIMITED))), 1_000);
+        apply_usage(&mut card, Ok(usage(900, true, Some(RATE_LIMITED))), 1_300);
         assert!(card.from_session_history);
         assert_eq!(card.last_updated_unix, Some(900));
         assert_eq!(card.retry_at_unix, Some(1_300));
         assert_eq!(card.visible_error(), Some(RATE_LIMITED));
 
         let mut card = usage(950, false, None);
-        apply_usage(&mut card, Ok(usage(900, true, Some(RATE_LIMITED))), 1_000);
+        apply_usage(&mut card, Ok(usage(900, true, Some(RATE_LIMITED))), 1_300);
         assert!(!card.from_session_history);
         assert_eq!(card.last_updated_unix, Some(950));
         assert_eq!(card.retry_at_unix, Some(1_300));

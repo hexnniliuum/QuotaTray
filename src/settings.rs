@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::model::Provider;
-use crate::palette::{Rgb, TrayTheme, UsageColors};
+use crate::palette::TrayTheme;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Source {
@@ -58,6 +58,7 @@ impl ProviderSettings {
         let variable = match provider {
             Provider::Claude => "CLAUDE_CONFIG_DIR",
             Provider::Codex => "CODEX_HOME",
+            Provider::Antigravity => unreachable!("agy keeps its own configuration"),
         };
         if let Some(path) = std::env::var_os(variable).filter(|value| !value.is_empty()) {
             let path = PathBuf::from(path);
@@ -76,6 +77,7 @@ pub fn default_directory(provider: Provider) -> &'static str {
     match provider {
         Provider::Claude => ".claude",
         Provider::Codex => ".codex",
+        Provider::Antigravity => unreachable!("agy keeps its own configuration"),
     }
 }
 
@@ -131,6 +133,7 @@ impl Settings {
                     "distro",
                     "windows_config_dir",
                     "wsl_config_dir",
+                    // Per-provider colors were removed; older configs still carry them.
                     "colors",
                 ]
                 .contains(&key.as_str())
@@ -158,10 +161,15 @@ impl Settings {
                 windows_config_dir: optional("windows_config_dir")?,
                 wsl_config_dir: optional("wsl_config_dir")?,
             };
-            if config
-                .windows_config_dir
-                .as_ref()
-                .is_some_and(|path| !PathBuf::from(path).is_absolute())
+            // agy keeps its own configuration, so Antigravity takes no directories.
+            if provider == Provider::Antigravity
+                && ["windows_config_dir", "wsl_config_dir"]
+                    .iter()
+                    .any(|key| fields.get(*key).is_some_and(|value| !value.is_null()))
+                || config
+                    .windows_config_dir
+                    .as_ref()
+                    .is_some_and(|path| !PathBuf::from(path).is_absolute())
                 || config
                     .wsl_config_dir
                     .as_ref()
@@ -195,35 +203,26 @@ impl Settings {
         }});
         for provider in Provider::ALL {
             let config = &self.providers[provider.index()];
-            let colors = appearance.colors[provider.index()];
             root[provider.key()] = json!({
                 "source": config.source.key(),
                 "distro": config.distro,
                 "windows_config_dir": config.windows_config_dir,
                 "wsl_config_dir": config.wsl_config_dir,
-                "colors": {
-                    "normal": format_color(colors.normal),
-                    "warning": format_color(colors.warning),
-                },
             });
+            if provider == Provider::Antigravity
+                && let Some(fields) = root[provider.key()].as_object_mut()
+            {
+                fields.remove("windows_config_dir");
+                fields.remove("wsl_config_dir");
+            }
         }
         Ok(root)
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct Appearance {
     pub tray_theme: TrayTheme,
-    pub colors: [UsageColors; Provider::COUNT],
-}
-
-impl Default for Appearance {
-    fn default() -> Self {
-        Self {
-            tray_theme: TrayTheme::default(),
-            colors: Provider::ALL.map(UsageColors::for_provider),
-        }
-    }
 }
 
 impl Appearance {
@@ -234,58 +233,8 @@ impl Appearance {
             Some(Value::String(value)) if value == "light" => TrayTheme::Light,
             _ => return Err("Invalid config.json: tray_theme must be light or dark.".into()),
         };
-        let mut appearance = Self {
-            tray_theme,
-            ..Self::default()
-        };
-        for provider in Provider::ALL {
-            if let Some(value) = root
-                .get(provider.key())
-                .and_then(|fields| fields.get("colors"))
-                .filter(|value| !value.is_null())
-            {
-                let invalid_color = || {
-                    format!(
-                        "Invalid config.json: {}.colors must contain normal or warning colors in #RRGGBB format.",
-                        provider.key()
-                    )
-                };
-                let colors = value.as_object().ok_or_else(invalid_color)?;
-                if colors
-                    .keys()
-                    .any(|key| !["normal", "warning"].contains(&key.as_str()))
-                {
-                    return Err(invalid_color());
-                }
-                let target = &mut appearance.colors[provider.index()];
-                for (key, color) in [
-                    ("normal", &mut target.normal),
-                    ("warning", &mut target.warning),
-                ] {
-                    if let Some(value) = colors.get(key).filter(|value| !value.is_null()) {
-                        *color = value
-                            .as_str()
-                            .and_then(parse_color)
-                            .ok_or_else(invalid_color)?;
-                    }
-                }
-            }
-        }
-        Ok(appearance)
+        Ok(Self { tray_theme })
     }
-}
-
-fn parse_color(value: &str) -> Option<Rgb> {
-    let hex = value.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    let value = u32::from_str_radix(hex, 16).ok()?;
-    Some(Rgb((value >> 16) as u8, (value >> 8) as u8, value as u8))
-}
-
-fn format_color(Rgb(red, green, blue): Rgb) -> String {
-    format!("#{red:02X}{green:02X}{blue:02X}")
 }
 
 pub fn settings_path() -> Result<PathBuf, String> {
@@ -342,18 +291,26 @@ mod tests {
 
     #[test]
     fn appearance_errors_preserve_sources_and_cannot_overwrite_the_config() {
-        for content in [
+        let mut settings = Settings::parse(
             r#"{"tray_theme":"lgiht","claude":{"source":"wsl","distro":"Ubuntu"},"codex":{"source":"windows"}}"#,
-            r#"{"claude":{"source":"wsl","distro":"Ubuntu","colors":{"normal":"red"}},"codex":{"source":"windows"}}"#,
-        ] {
-            let mut settings = Settings::parse(content).unwrap();
-            assert_eq!(settings.providers[0].source, Source::Wsl);
-            assert_eq!(settings.providers[0].distro.as_deref(), Some("Ubuntu"));
-            assert_eq!(settings.providers[1].source, Source::Windows);
-            assert!(settings.appearance.is_err());
-            settings.providers[0].source = Source::Windows;
-            assert!(settings.to_json().is_err());
+        )
+        .unwrap();
+        assert_eq!(settings.providers[0].source, Source::Wsl);
+        assert_eq!(settings.providers[0].distro.as_deref(), Some("Ubuntu"));
+        assert_eq!(settings.providers[1].source, Source::Windows);
+        assert!(settings.appearance.is_err());
+        settings.providers[0].source = Source::Windows;
+        assert!(settings.to_json().is_err());
+    }
+
+    #[test]
+    fn antigravity_takes_no_config_directories() {
+        assert!(Settings::parse(r#"{"antigravity":{"wsl_config_dir":null}}"#).is_ok());
+        for key in ["windows_config_dir", "wsl_config_dir"] {
+            assert!(Settings::parse(&format!(r#"{{"antigravity":{{"{key}":""}}}}"#)).is_err());
         }
+        let saved = Settings::default().to_json().unwrap();
+        assert!(saved["antigravity"].get("wsl_config_dir").is_none());
     }
 
     #[test]
@@ -407,17 +364,13 @@ mod tests {
         let legacy = directory.join("sources.json");
         assert_eq!(config_path(&directory).unwrap(), path);
         assert!(!path.exists());
-        let original = r##"{"claude":{"source":"wsl","colors":{"normal":"#123456"}}}"##;
+        let original = r#"{"claude":{"source":"wsl"}}"#;
         fs::write(&legacy, original).unwrap();
         assert_eq!(config_path(&directory).unwrap(), path);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
         assert!(!legacy.exists());
         let settings = Settings::parse(&fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(settings.providers[0].source, Source::Wsl);
-        assert_eq!(
-            settings.appearance.as_ref().unwrap().colors[0].normal,
-            Rgb(18, 52, 86)
-        );
         fs::write(&legacy, "legacy file must not replace config").unwrap();
         assert_eq!(config_path(&directory).unwrap(), path);
         assert_eq!(fs::read_to_string(&path).unwrap(), original);
@@ -484,72 +437,18 @@ mod tests {
     }
 
     #[test]
-    fn missing_colors_use_defaults_and_partial_overrides_keep_other_defaults() {
-        let defaults = Appearance::default();
-        assert_eq!(
-            Settings::parse("{}").unwrap().appearance.unwrap().colors,
-            defaults.colors
-        );
+    fn legacy_color_overrides_are_ignored_and_dropped_on_save() {
         let settings = Settings::parse(
-            r##"{"claude":{"colors":{"normal":"#12aB34"}},"codex":{"colors":{"warning":"#56789a"}}}"##,
-        ).unwrap();
-        assert_eq!(
-            settings.appearance.as_ref().unwrap().colors[0].at(75.0),
-            Rgb(18, 171, 52)
-        );
-        assert_eq!(
-            settings.appearance.as_ref().unwrap().colors[0].at(80.0),
-            defaults.colors[0].warning
-        );
-        assert_eq!(
-            settings.appearance.as_ref().unwrap().colors[1].at(79.9),
-            defaults.colors[1].normal
-        );
-        assert_eq!(
-            settings.appearance.as_ref().unwrap().colors[1].at(80.0),
-            Rgb(86, 120, 154)
-        );
-        let cleared = Settings::parse(
-            r#"{"claude":{"colors":null},"codex":{"colors":{"normal":null,"warning":null}}}"#,
+            r##"{"claude":{"source":"wsl","colors":{"normal":"red","warnng":"#123456"}}}"##,
         )
         .unwrap();
-        assert_eq!(cleared.appearance.as_ref().unwrap().colors, defaults.colors);
-    }
-
-    #[test]
-    fn saving_a_source_change_preserves_color_overrides() {
-        let mut settings =
-            Settings::parse(r##"{"claude":{"colors":{"normal":"#123456","warning":"#ABCDEF"}}}"##)
-                .unwrap();
-        settings.providers[0].source = Source::Windows;
-        let reloaded = Settings::parse(&settings.to_json().unwrap().to_string()).unwrap();
-        assert_eq!(reloaded.providers, settings.providers);
-        assert_eq!(
-            reloaded.appearance.as_ref().unwrap().colors,
-            settings.appearance.as_ref().unwrap().colors
+        assert_eq!(settings.providers[0].source, Source::Wsl);
+        assert_eq!(settings.appearance, Ok(Appearance::default()));
+        let saved = settings.to_json().unwrap();
+        assert!(
+            Provider::ALL
+                .iter()
+                .all(|provider| saved[provider.key()].get("colors").is_none())
         );
-        assert_eq!(
-            reloaded.appearance.as_ref().unwrap().colors[0].at(80.0),
-            Rgb(171, 205, 239)
-        );
-    }
-
-    #[test]
-    fn malformed_colors_return_an_actionable_error() {
-        for colors in [
-            json!({"normal": "red"}),
-            json!({"normal": "123456"}),
-            json!({"normal": "#123"}),
-            json!({"normal": "#GG1234"}),
-            json!({"normal": "#é1234"}),
-            json!({"warning": 123456}),
-            json!({"warnng": "#123456"}),
-            json!([]),
-        ] {
-            let content = json!({"claude": {"colors": colors}}).to_string();
-            let error = Settings::parse(&content).unwrap().appearance.unwrap_err();
-            assert!(error.contains("claude.colors"));
-            assert!(error.contains("#RRGGBB"));
-        }
     }
 }

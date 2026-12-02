@@ -1,13 +1,10 @@
-use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::time::Duration;
 
 use crate::model::Provider;
-use crate::process::ManagedChild;
+use crate::process::{self, OutputError};
 use crate::settings::{ProviderSettings, default_directory};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -15,6 +12,7 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(8);
 const SCRIPT_NAME: &str = "quota-tray";
 const CODEX_SCRIPT: &str =
     r#"if [ -n "$1" ]; then export CODEX_HOME="$1"; fi; shift; exec codex "$@""#;
+const AGY_USAGE_SCRIPT: &str = "exec agy usage --json";
 const CONFIG_PATH_SCRIPT: &str = r#"dir="$1"; if [ -z "$dir" ]; then case "$2" in .codex) dir="${CODEX_HOME:-$HOME/.codex}";; .claude) dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}";; esac; fi; case "$dir" in /*) wslpath -w "$dir";; *) exit 2;; esac"#;
 
 fn base_command(distro: Option<&str>) -> Command {
@@ -39,6 +37,13 @@ pub fn codex_command(config: &ProviderSettings) -> Command {
     command
 }
 
+/// Runs `agy usage --json` from the WSL home directory.
+pub fn agy_usage_command(config: &ProviderSettings) -> Command {
+    let mut command = base_command(config.distro.as_deref());
+    command.args(["--cd", "~", "--exec", "bash", "-lc", AGY_USAGE_SCRIPT]);
+    command
+}
+
 pub fn config_path(config: &ProviderSettings, provider: Provider) -> Result<PathBuf, String> {
     let mut command = base_command(config.distro.as_deref());
     command.args([
@@ -55,46 +60,23 @@ pub fn config_path(config: &ProviderSettings, provider: Provider) -> Result<Path
 }
 
 // Keep discovery bounded even if a distro or login shell never finishes.
-fn output_timeout(mut command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
-    let mut child = ManagedChild::spawn(&mut command).map_err(|_| {
-        "WSL unavailable. Choose Windows in Settings or install/start the selected distro."
-            .to_string()
-    })?;
-    let stdout = child.stdout.take().unwrap();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
-        let mut bytes = Vec::new();
-        let result = stdout
-            .take(64 * 1024)
-            .read_to_end(&mut bytes)
-            .map(|_| bytes);
-        let _ = sender.send(result);
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
-            _ => {
-                return Err("WSL discovery timed out. Start the selected distro or choose Windows in Settings.".into());
-            }
-        }
-    };
-    if !status.success() {
-        return Err(
+fn output_timeout(command: Command, timeout: Duration) -> Result<Vec<u8>, String> {
+    match process::output_timeout(command, timeout) {
+        Ok((status, output)) if status.success() => Ok(output),
+        Ok(_) => Err(
             "WSL discovery failed. Check the distro, bash, and configuration directory in Settings."
                 .into(),
-        );
+        ),
+        Err(OutputError::Spawn) => Err(
+            "WSL unavailable. Choose Windows in Settings or install/start the selected distro."
+                .into(),
+        ),
+        Err(OutputError::TimedOut) => Err(
+            "WSL discovery timed out. Start the selected distro or choose Windows in Settings."
+                .into(),
+        ),
+        Err(OutputError::Read) => Err("WSL path output could not be read.".into()),
     }
-    receiver
-        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-        .map_err(|_| "WSL path output timed out.".to_string())?
-        .map_err(|_| "WSL path output could not be read.".to_string())
 }
 
 fn parse_windows_path(output: &[u8]) -> Result<PathBuf, String> {
@@ -125,6 +107,8 @@ fn decode_console(output: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     #[test]

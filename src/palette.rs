@@ -1,4 +1,4 @@
-use crate::model::{Provider, ServiceStatusLevel};
+use crate::model::ServiceStatusLevel;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Rgb(pub u8, pub u8, pub u8);
@@ -136,35 +136,18 @@ fn contrast(a: Rgb, b: Rgb) -> f64 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct UsageColors {
-    pub normal: Rgb,
-    pub warning: Rgb,
-}
-
-impl UsageColors {
-    pub fn for_provider(provider: Provider) -> Self {
-        match provider {
-            Provider::Claude => Self {
-                normal: Rgb(229, 184, 61),
-                warning: Rgb(255, 69, 31),
-            },
-            Provider::Codex => Self {
-                normal: Rgb(229, 231, 235),
-                warning: Rgb(255, 50, 120),
-            },
-        }
-    }
-
-    pub fn at(self, used_percent: f64) -> Rgb {
-        if used_percent >= 80.0 {
-            self.warning
-        } else {
-            self.normal
-        }
+/// Usage color shared by every provider: neutral until the whole-number
+/// percentage shown next to it reads 100.
+pub fn usage_level_color(used_percent: f64) -> Rgb {
+    if used_percent >= 99.5 {
+        USAGE_LIMIT
+    } else {
+        USAGE
     }
 }
 
+pub const USAGE: Rgb = Rgb(229, 231, 235);
+pub const USAGE_LIMIT: Rgb = Rgb(255, 69, 58);
 pub const BACKGROUND: Rgb = Rgb(28, 28, 30);
 pub const CARD: Rgb = Rgb(36, 36, 38);
 pub const CARD_RULE: Rgb = Rgb(49, 49, 51);
@@ -229,34 +212,24 @@ mod tests {
                 assert!(contrast(text, surface) >= 4.5);
             }
         }
-        for percentage in [20.0, 80.0] {
-            let adjusted = Provider::ALL.map(|provider| {
-                let color = UsageColors::for_provider(provider).at(percentage);
-                assert_eq!(TrayTheme::Dark.dashboard_usage_color(color), color);
-                let color = theme.dashboard_usage_color(color);
-                for surface in [colors.card, colors.pill] {
-                    assert!(contrast(color, blend(surface, color, 0.2)) >= 3.0);
-                }
-                color
-            });
-            assert_ne!(adjusted[0], adjusted[1]);
+        for color in [USAGE, USAGE_LIMIT] {
+            assert_eq!(TrayTheme::Dark.dashboard_usage_color(color), color);
+            let color = theme.dashboard_usage_color(color);
+            for surface in [colors.card, colors.pill] {
+                assert!(contrast(color, blend(surface, color, 0.2)) >= 3.0);
+            }
         }
     }
 
     #[test]
-    fn light_tray_colors_have_contrast_and_preserve_provider_distinction() {
+    fn light_tray_usage_colors_have_contrast() {
         let theme = TrayTheme::Light;
         assert!(contrast(theme.text(), theme.background()) >= 7.0);
-        for percentage in [20.0, 80.0] {
-            let colors = Provider::ALL.map(|provider| {
-                let color = UsageColors::for_provider(provider).at(percentage);
-                assert_eq!(TrayTheme::Dark.usage_color(color), color);
-                let light = theme.usage_color(color);
-                assert!(contrast(light, theme.track()) >= 3.0);
-                assert!(contrast(light, theme.background()) >= 3.0);
-                light
-            });
-            assert_ne!(colors[0], colors[1]);
+        for color in [USAGE, USAGE_LIMIT] {
+            assert_eq!(TrayTheme::Dark.usage_color(color), color);
+            let light = theme.usage_color(color);
+            assert!(contrast(light, theme.track()) >= 3.0);
+            assert!(contrast(light, theme.background()) >= 3.0);
         }
         for color in [Rgb(0, 0, 0), Rgb(255, 255, 255), Rgb(255, 255, 0)] {
             assert!(contrast(theme.usage_color(color), theme.track()) >= 3.0);
@@ -264,35 +237,14 @@ mod tests {
     }
 
     #[test]
-    fn provider_palettes_remain_distinct_at_each_threshold() {
-        for percentage in [20.0, 75.0, 79.9, 80.0, 95.0] {
-            let colors =
-                Provider::ALL.map(|provider| UsageColors::for_provider(provider).at(percentage));
-            assert_ne!(colors[0], colors[1]);
+    fn usage_turns_red_when_shown_as_100() {
+        for percentage in [0.0, 80.0, 99.4] {
+            assert_eq!(usage_level_color(percentage), USAGE);
+            assert_ne!(format!("{percentage:.0}"), "100");
         }
-    }
-
-    #[test]
-    fn colors_follow_the_provider_specific_severity_order() {
-        for percentage in [20.0, 75.0, 79.9] {
-            assert_eq!(
-                UsageColors::for_provider(Provider::Claude).at(percentage),
-                Rgb(229, 184, 61)
-            );
-            assert_eq!(
-                UsageColors::for_provider(Provider::Codex).at(percentage),
-                Rgb(229, 231, 235)
-            );
-        }
-        for percentage in [80.0, 95.0, 100.0] {
-            assert_eq!(
-                UsageColors::for_provider(Provider::Claude).at(percentage),
-                Rgb(255, 69, 31)
-            );
-            assert_eq!(
-                UsageColors::for_provider(Provider::Codex).at(percentage),
-                Rgb(255, 50, 120)
-            );
+        for percentage in [99.5, 99.9, 100.0] {
+            assert_eq!(format!("{percentage:.0}"), "100");
+            assert_eq!(usage_level_color(percentage), USAGE_LIMIT);
         }
     }
 

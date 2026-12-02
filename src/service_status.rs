@@ -7,6 +7,8 @@ pub fn refresh(provider: Provider) -> Result<ServiceStatus, String> {
     let host = match provider {
         Provider::Claude => "status.claude.com",
         Provider::Codex => "status.openai.com",
+        // Not called: Provider::has_status_page is false.
+        Provider::Antigravity => return Ok(ServiceStatus::new(ServiceStatusLevel::Unavailable)),
     };
     let (status, body) = winhttp::get(host, "/api/v2/status.json", &[])?;
     if status != 200 {

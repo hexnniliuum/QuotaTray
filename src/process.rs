@@ -1,6 +1,11 @@
+use std::io::Read;
 use std::ops::{Deref, DerefMut};
 use std::os::windows::io::AsRawHandle;
-use std::process::{Child, Command};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::System::JobObjects::{
@@ -8,6 +13,71 @@ use windows::Win32::System::JobObjects::{
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject,
 };
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Finds `<stem>.exe` or `<stem>.cmd` on the absolute PATH entries, falling
+/// back to a bare `stem` lookup.
+pub fn windows_command(stem: &str) -> Command {
+    if let Some(path) = std::env::var_os("PATH") {
+        for directory in std::env::split_paths(&path) {
+            if !directory.is_absolute() {
+                continue;
+            }
+            for extension in ["exe", "cmd"] {
+                let candidate = directory.join(format!("{stem}.{extension}"));
+                if candidate.is_file() {
+                    return Command::new(candidate);
+                }
+            }
+        }
+    }
+    Command::new(stem)
+}
+
+#[derive(Debug, PartialEq)]
+pub enum OutputError {
+    Spawn,
+    TimedOut,
+    Read,
+}
+
+/// Runs `command` hidden and returns its exit status and up to 64 KiB of
+/// stdout, killing it and its descendants once `timeout` passes.
+pub fn output_timeout(
+    mut command: Command,
+    timeout: Duration,
+) -> Result<(ExitStatus, Vec<u8>), OutputError> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW);
+    let mut child = ManagedChild::spawn(&mut command).map_err(|_| OutputError::Spawn)?;
+    let stdout = child.stdout.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let result = stdout
+            .take(64 * 1024)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes);
+        let _ = sender.send(result);
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => thread::sleep(Duration::from_millis(20)),
+            _ => return Err(OutputError::TimedOut),
+        }
+    };
+    let output = receiver
+        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| OutputError::TimedOut)?
+        .map_err(|_| OutputError::Read)?;
+    Ok((status, output))
+}
 
 pub struct ManagedChild {
     child: Child,

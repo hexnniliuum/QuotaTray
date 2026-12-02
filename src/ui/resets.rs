@@ -127,6 +127,7 @@ fn offer_for(provider: Provider, credits: Option<&ResetCredits>) -> Result<Offer
     let credits = credits.ok_or(match provider {
         Provider::Codex => "This Codex version or account did not provide reset availability. Update Codex and try again.",
         Provider::Claude => "This Claude account does not offer banked resets.",
+        Provider::Antigravity => "Antigravity resets are not supported.",
     })?;
     let choices = credits.choices(now_unix());
     match provider {
@@ -153,6 +154,7 @@ fn offer_for(provider: Provider, credits: Option<&ResetCredits>) -> Result<Offer
             }
             Ok(Offer::choose(choices))
         }
+        Provider::Antigravity => Err(no_resets()),
     }
 }
 
@@ -172,6 +174,7 @@ fn open_live(provider: Provider, config: &ProviderSettings) -> LiveResult {
             let credits = session.snapshot.reset_credits.clone();
             (Session::Claude(session), credits)
         }
+        Provider::Antigravity => return Err("Antigravity resets are not supported.".into()),
     };
     let offer = offer_for(provider, credits.as_ref());
     Ok((session, offer))
