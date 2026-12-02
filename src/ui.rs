@@ -637,7 +637,12 @@ fn create_usage_icon_and_tip(
         .map(|window| format!("{:.0}", window.used_percent))
         .unwrap_or_else(|| "--".to_string());
     let color = displayed
-        .map(|window| theme.usage_color(palette::usage_level_color(window.used_percent)))
+        .map(|window| {
+            theme.usage_color(palette::usage_level_color(
+                snapshot.provider,
+                window.used_percent,
+            ))
+        })
         .unwrap_or(theme.track());
     let mut heading = snapshot.provider.name().to_string();
     if snapshot.provider.has_status_page() {
@@ -1147,8 +1152,12 @@ fn paint_provider(
                 layout.colors().dim_text,
                 DT_LEFT | DT_SINGLELINE,
             ),
-            CardRow::Window(window) => paint_window_row(dc, window, row_top, layout, cursor),
-            CardRow::Models(windows) => paint_model_pills(dc, windows, row_top, layout),
+            CardRow::Window(window) => {
+                paint_window_row(dc, snapshot.provider, window, row_top, layout, cursor)
+            }
+            CardRow::Models(windows) => {
+                paint_model_pills(dc, snapshot.provider, windows, row_top, layout)
+            }
             CardRow::ExtraUsage(budget) => paint_extra_usage(dc, budget, row_top, layout),
             CardRow::Resets => {
                 let label = reset_label(&snapshot);
@@ -1209,6 +1218,7 @@ fn paint_provider(
 /// the percentage, and the time until reset.
 fn paint_window_row(
     dc: HDC,
+    provider: Provider,
     window: &UsageWindow,
     top: i32,
     layout: Layout,
@@ -1224,7 +1234,7 @@ fn paint_window_row(
     };
     let color = layout
         .theme
-        .dashboard_usage_color(palette::usage_level_color(percentage));
+        .dashboard_usage_color(palette::usage_level_color(provider, percentage));
     draw_text(
         dc,
         layout,
@@ -1339,7 +1349,13 @@ fn paint_trace(
     );
 }
 
-fn paint_model_pills(dc: HDC, windows: &[UsageWindow], top: i32, layout: Layout) {
+fn paint_model_pills(
+    dc: HDC,
+    provider: Provider,
+    windows: &[UsageWindow],
+    top: i32,
+    layout: Layout,
+) {
     let now = now_unix();
     let mut left = CARD_LEFT;
     for window in windows {
@@ -1364,7 +1380,7 @@ fn paint_model_pills(dc: HDC, windows: &[UsageWindow], top: i32, layout: Layout)
         );
         let color = layout
             .theme
-            .dashboard_usage_color(palette::usage_level_color(percentage));
+            .dashboard_usage_color(palette::usage_level_color(provider, percentage));
         paint_meter(
             dc,
             layout.rect(left + 4, top + 24, right - 4, top + 26),
@@ -1560,7 +1576,7 @@ mod tests {
     #[test]
     fn light_tray_uses_light_background_and_track_without_changing_ring_or_transparency() {
         let theme = TrayTheme::Light;
-        let color = theme.usage_color(palette::USAGE);
+        let color = theme.usage_color(palette::usage_level_color(Provider::Codex, 0.0));
         for status in [
             ServiceStatusLevel::Operational,
             ServiceStatusLevel::MajorOutage,
