@@ -3,7 +3,7 @@ mod drawing;
 mod layout;
 mod resets;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::mem::size_of;
 use std::ptr::null_mut;
 use std::sync::atomic::Ordering;
@@ -83,6 +83,8 @@ const MENU_TIMER: usize = 2;
 thread_local! {
     /// The update line the open Settings menu shows, while it is open.
     static SHOWN_UPDATE_LABEL: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Set when MENU_TIMER closed the menu to show a new update line.
+    static MENU_REFRESHED: Cell<bool> = const { Cell::new(false) };
 }
 
 #[derive(Clone, Copy)]
@@ -378,9 +380,9 @@ unsafe extern "system" fn dashboard_proc(
                         .as_ref()
                         .is_some_and(|shown| *shown != update::menu_label().0)
                 });
-                if stale {
-                    // The menu reopens with the new line; see show_settings_menu.
-                    unsafe { EndMenu() }.ok();
+                // The menu reopens with the new line; see show_settings_menu.
+                if stale && unsafe { EndMenu() }.is_ok() {
+                    MENU_REFRESHED.set(true);
                 }
             }
             LRESULT(0)
@@ -486,6 +488,7 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
         }
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.ok();
         let (update_label, update_enabled) = update::menu_label();
+        let shown_label = update_label.clone();
         let update_label = crate::wide(update_label);
         let flags = if update_enabled {
             MF_STRING
@@ -522,7 +525,7 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
             )
         }
         .map_err(|_| "Could not build Settings menu.".to_string())?;
-        SHOWN_UPDATE_LABEL.set(Some(update::menu_label().0));
+        SHOWN_UPDATE_LABEL.set(Some(shown_label));
         unsafe { SetTimer(Some(hwnd), MENU_TIMER, 250, None) };
         let selected = unsafe {
             TrackPopupMenu(
@@ -537,10 +540,14 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
         }
         .0 as usize;
         unsafe { KillTimer(Some(hwnd), MENU_TIMER) }.ok();
-        let shown = SHOWN_UPDATE_LABEL.take();
+        SHOWN_UPDATE_LABEL.take();
+        let refreshed = MENU_REFRESHED.replace(false);
         if selected == 0 {
-            // EndMenu from MENU_TIMER, as opposed to a click elsewhere.
-            return Ok(shown.is_some_and(|shown| shown != update::menu_label().0));
+            // Reopen only after MENU_TIMER closed it while the dashboard is
+            // still in front, not after a click elsewhere or Esc.
+            let in_front =
+                unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd };
+            return Ok(refreshed && in_front);
         }
         if (MENU_SOURCE_BASE..MENU_ADVANCED_SETTINGS).contains(&selected) {
             let choice = selected - MENU_SOURCE_BASE;
