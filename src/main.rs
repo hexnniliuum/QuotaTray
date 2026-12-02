@@ -13,6 +13,7 @@ mod settings;
 mod startup;
 mod tray_promotion;
 mod ui;
+mod update;
 mod visibility;
 mod winhttp;
 mod wsl;
@@ -55,6 +56,7 @@ fn main() {
     }
     diagnostics::shutdown();
     unsafe { CloseHandle(mutex).ok() };
+    update::restart_if_installed();
 }
 
 fn show_error(message: &str) {

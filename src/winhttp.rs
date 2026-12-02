@@ -98,7 +98,12 @@ impl Drop for InternetHandle {
 }
 
 pub fn get(host: &str, path: &str, headers: &[(&str, &str)]) -> Result<(u32, Vec<u8>), String> {
-    request("GET", host, path, headers, &[], 10_000)
+    request("GET", host, path, headers, &[], 10_000, 1024 * 1024)
+}
+
+/// Downloads a file of up to 32 MB, following HTTPS redirects.
+pub fn download(host: &str, path: &str) -> Result<(u32, Vec<u8>), String> {
+    request("GET", host, path, &[], &[], 30_000, 32 * 1024 * 1024)
 }
 
 /// Sends `body` as-is; callers set Content-Type. The long timeout covers
@@ -109,7 +114,7 @@ pub fn post(
     headers: &[(&str, &str)],
     body: &[u8],
 ) -> Result<(u32, Vec<u8>), String> {
-    request("POST", host, path, headers, body, 25_000)
+    request("POST", host, path, headers, body, 25_000, 1024 * 1024)
 }
 
 fn request(
@@ -119,6 +124,7 @@ fn request(
     headers: &[(&str, &str)],
     body: &[u8],
     timeout_ms: i32,
+    max_bytes: usize,
 ) -> Result<(u32, Vec<u8>), String> {
     let agent = wide(concat!("QuotaTray/", env!("CARGO_PKG_VERSION")));
     let host = wide(host);
@@ -231,8 +237,11 @@ fn request(
         if available == 0 {
             break;
         }
-        if body.len().saturating_add(available as usize) > 1024 * 1024 {
-            return Err("Response exceeded the 1 MB safety limit.".to_string());
+        if body.len().saturating_add(available as usize) > max_bytes {
+            return Err(format!(
+                "Response exceeded the {} MB safety limit.",
+                max_bytes / (1024 * 1024)
+            ));
         }
         let start = body.len();
         body.resize(start + available as usize, 0);
