@@ -86,13 +86,14 @@ pub fn menu_label() -> (String, bool) {
 /// closes `tray` to restart.
 pub fn menu_clicked(tray: HWND) {
     let tray = tray.0 as isize;
-    let mut status = current_status();
+    // No expiry here: the click answers the line the open menu still shows.
+    let mut status = STATUS.lock().unwrap();
     match &*status {
         Status::Idle => {
             *status = Status::Checking;
             drop(status);
             thread::spawn(|| {
-                check();
+                check(false);
             });
         }
         Status::Available(release, _) => {
@@ -121,8 +122,7 @@ pub fn start_launch_check(tray: HWND) {
             }
             *status = Status::Checking;
         }
-        if let Some(release) = check() {
-            *STATUS.lock().unwrap() = Status::Installing(release.version.clone());
+        if let Some(release) = check(true) {
             install_and_restart(tray, &release);
         }
     });
@@ -130,11 +130,22 @@ pub fn start_launch_check(tray: HWND) {
 
 /// Starts the installed update. Call after the UI loop has ended and the
 /// single-instance mutex is released.
+/// If Windows refuses the new exe, the replaced one goes back and starts.
 pub fn restart_if_installed() {
-    if let Some(exe) = RESTART.get()
-        && let Err(error) = std::process::Command::new(exe).arg(UPDATED_ARG).spawn()
-    {
-        diagnostics::event("ERROR", &format!("could not restart after update: {error}"));
+    let Some(exe) = RESTART.get() else {
+        return;
+    };
+    let start = || std::process::Command::new(exe).arg(UPDATED_ARG).spawn();
+    let Err(error) = start() else {
+        return;
+    };
+    diagnostics::event("ERROR", &format!("could not start the update: {error}"));
+    let restored = fs::remove_file(exe).and_then(|_| fs::rename(sibling(exe, "old"), exe));
+    if let Err(error) = restored.and_then(|_| start().map(drop)) {
+        diagnostics::event(
+            "ERROR",
+            &format!("could not restore the previous exe: {error}"),
+        );
     }
 }
 
@@ -150,13 +161,20 @@ fn current_status() -> MutexGuard<'static, Status> {
 }
 
 /// Sets the menu status from a fresh check and returns a newer release.
-fn check() -> Option<Release> {
+/// `install_found` marks a found release as installing, so no click can
+/// start a second install.
+fn check(install_found: bool) -> Option<Release> {
     let result = latest_release();
     let now = Instant::now();
     let (status, newer) = match result {
         Ok(release) if is_newer(&release.version, env!("CARGO_PKG_VERSION")) => {
             diagnostics::event("INFO", &format!("update {} available", release.version));
-            (Status::Available(release.clone(), now), Some(release))
+            let status = if install_found {
+                Status::Installing(release.version.clone())
+            } else {
+                Status::Available(release.clone(), now)
+            };
+            (status, Some(release))
         }
         Ok(_) => (Status::UpToDate(now), None),
         Err(error) => {
@@ -261,7 +279,12 @@ fn install(release: &Release) -> Result<(), String> {
         return Err(format!("could not move the running exe: {error}"));
     }
     if let Err(error) = fs::rename(&new, &exe) {
-        let _ = fs::rename(&old, &exe);
+        // Without the old exe back in place, the update file is the only copy left.
+        if let Err(restore) = fs::rename(&old, &exe) {
+            return Err(format!(
+                "could not place the update ({error}) or restore the previous exe ({restore})"
+            ));
+        }
         let _ = fs::remove_file(&new);
         return Err(format!("could not place the update: {error}"));
     }
