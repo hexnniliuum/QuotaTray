@@ -22,6 +22,8 @@ const DOWNLOAD_PREFIX: &str = "https://github.com/";
 const ASSET_NAME: &str = "quota-tray.exe";
 /// How long a check result stays on the Settings menu line.
 const RESULT_DISPLAY: Duration = Duration::from_secs(15);
+/// The shortest time a manual check shows "Checking for updates...".
+const CHECKING_DISPLAY: Duration = Duration::from_secs(1);
 const SETTINGS_KEY: &str = "Software\\QuotaTray";
 const AUTO_UPDATE_VALUE: &str = "AutoUpdate";
 /// Marks the restart after an update, which skips the launch check.
@@ -96,7 +98,10 @@ pub fn menu_clicked(tray: HWND) {
             *status = Status::Checking;
             drop(status);
             thread::spawn(|| {
-                check(false);
+                let started = Instant::now();
+                let release = latest_release();
+                thread::sleep(CHECKING_DISPLAY.saturating_sub(started.elapsed()));
+                set_check_result(release, false);
             });
         }
         Status::Available(release, _) => {
@@ -125,7 +130,7 @@ pub fn start_launch_check(tray: HWND) {
             }
             *status = Status::Checking;
         }
-        if let Some(release) = check(true) {
+        if let Some(release) = set_check_result(latest_release(), true) {
             install_and_restart(tray, &release);
         }
     });
@@ -173,8 +178,7 @@ fn current_status() -> MutexGuard<'static, Status> {
 /// Sets the menu status from a fresh check and returns a newer release.
 /// `install_found` marks a found release as installing, so no click can
 /// start a second install.
-fn check(install_found: bool) -> Option<Release> {
-    let result = latest_release();
+fn set_check_result(result: Result<Release, String>, install_found: bool) -> Option<Release> {
     let now = Instant::now();
     let (status, newer) = match result {
         Ok(release) if is_newer(&release.version, env!("CARGO_PKG_VERSION")) => {
