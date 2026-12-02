@@ -46,6 +46,9 @@ enum Status {
 static STATUS: Mutex<Status> = Mutex::new(Status::Idle);
 /// The exe path to start once the UI loop has ended, set after an install.
 static RESTART: OnceLock<PathBuf> = OnceLock::new();
+/// Held while the exe files are swapped; true once the app is closing, which
+/// stops a swap that has not started yet.
+static SWAP: Mutex<bool> = Mutex::new(false);
 
 pub fn auto_update_enabled() -> bool {
     let mut data = [0u8; 4];
@@ -128,7 +131,14 @@ pub fn start_launch_check(tray: HWND) {
     });
 }
 
-/// Starts the installed update. Call after the UI loop has ended and the
+/// Waits out a swap in progress and blocks later ones, so exiting never
+/// leaves the exe missing. Call after the UI loop ends, while the
+/// single-instance mutex is still held.
+pub fn stop_swaps() {
+    *SWAP.lock().unwrap() = true;
+}
+
+/// Starts the installed update. Call after `stop_swaps` and once the
 /// single-instance mutex is released.
 /// If Windows refuses the new exe, the replaced one goes back and starts.
 pub fn restart_if_installed() {
@@ -140,7 +150,7 @@ pub fn restart_if_installed() {
         return;
     };
     diagnostics::event("ERROR", &format!("could not start the update: {error}"));
-    let restored = fs::remove_file(exe).and_then(|_| fs::rename(sibling(exe, "old"), exe));
+    let restored = fs::rename(sibling(exe, "old"), exe);
     if let Err(error) = restored.and_then(|_| start().map(drop)) {
         diagnostics::event(
             "ERROR",
@@ -272,7 +282,15 @@ fn install(release: &Release) -> Result<(), String> {
     }
     let new = sibling(&exe, "new");
     let old = sibling(&exe, "old");
-    fs::write(&new, &body).map_err(|error| format!("could not save the update: {error}"))?;
+    if let Err(error) = fs::write(&new, &body) {
+        let _ = fs::remove_file(&new);
+        return Err(format!("could not save the update: {error}"));
+    }
+    let closing = SWAP.lock().unwrap();
+    if *closing {
+        let _ = fs::remove_file(&new);
+        return Err("the app is closing".into());
+    }
     let _ = fs::remove_file(&old);
     if let Err(error) = fs::rename(&exe, &old) {
         let _ = fs::remove_file(&new);
