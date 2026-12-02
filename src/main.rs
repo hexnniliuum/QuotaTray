@@ -13,6 +13,7 @@ mod settings;
 mod startup;
 mod tray_promotion;
 mod ui;
+mod update;
 mod visibility;
 mod winhttp;
 mod wsl;
@@ -53,8 +54,10 @@ fn main() {
         diagnostics::event("ERROR", &format!("UI loop stopped with an error: {error}"));
         show_error(&format!("Quota Tray could not start.\n\n{error}"));
     }
+    update::stop_swaps();
     diagnostics::shutdown();
     unsafe { CloseHandle(mutex).ok() };
+    update::restart_if_installed();
 }
 
 fn show_error(message: &str) {

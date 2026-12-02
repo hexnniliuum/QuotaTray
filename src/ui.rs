@@ -33,7 +33,7 @@ use crate::palette::{self, Rgb, TrayTheme, blend};
 use crate::pulse::{self, Frame, Trace};
 use crate::settings::{self, Settings, Source};
 use crate::tray_promotion;
-use crate::{diagnostics, startup};
+use crate::{diagnostics, startup, update};
 
 use animation::{DashboardAnimation, PULSE_TIMER, PulseClock};
 use drawing::{
@@ -75,6 +75,8 @@ const MENU_ADVANCED_SETTINGS: usize = MENU_SOURCE_BASE + Provider::COUNT * Sourc
 const MENU_APPEARANCE_ERROR: usize = MENU_ADVANCED_SETTINGS + 1;
 const MENU_START_WITH_WINDOWS: usize = MENU_APPEARANCE_ERROR + 1;
 const MENU_SHOW_IN_TRAY: usize = MENU_START_WITH_WINDOWS + 1;
+const MENU_AUTO_UPDATE: usize = MENU_SHOW_IN_TRAY + 1;
+const MENU_CHECK_UPDATES: usize = MENU_AUTO_UPDATE + 1;
 
 #[derive(Clone, Copy)]
 struct DashboardMetrics {
@@ -169,6 +171,7 @@ pub fn run(state: Arc<SharedState>) -> windows::core::Result<()> {
         )?;
         state.set_tray_window(tray);
         update_tray_icons(tray, &state);
+        update::start_launch_check(tray);
 
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
@@ -426,6 +429,7 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
         }
         let start_with_windows = startup::is_enabled();
         let show_in_tray = tray_promotion::is_promoted();
+        let auto_update = update::auto_update_enabled();
         let toggles = [
             (
                 MENU_START_WITH_WINDOWS,
@@ -433,6 +437,11 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
                 Some(start_with_windows),
             ),
             (MENU_SHOW_IN_TRAY, w!("Show in tray"), show_in_tray),
+            (
+                MENU_AUTO_UPDATE,
+                w!("Update automatically"),
+                Some(auto_update),
+            ),
         ];
         for (id, label, checked) in toggles {
             let Some(checked) = checked else {
@@ -446,6 +455,23 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
             unsafe { AppendMenuW(menu, flags, id, label) }
                 .map_err(|_| "Could not build Settings menu.".to_string())?;
         }
+        unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.ok();
+        let (update_label, update_enabled) = update::menu_label();
+        let update_label = crate::wide(update_label);
+        let flags = if update_enabled {
+            MF_STRING
+        } else {
+            MF_STRING | MF_GRAYED
+        };
+        unsafe {
+            AppendMenuW(
+                menu,
+                flags,
+                MENU_CHECK_UPDATES,
+                PCWSTR(update_label.as_ptr()),
+            )
+        }
+        .map_err(|_| "Could not build Settings menu.".to_string())?;
         unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, None) }.ok();
         if settings.appearance.is_err() {
             unsafe {
@@ -493,6 +519,12 @@ fn show_settings_menu(hwnd: HWND, state: &SharedState) -> Result<(), String> {
         } else if selected == MENU_SHOW_IN_TRAY {
             if let Some(shown) = show_in_tray {
                 tray_promotion::set_promoted(!shown);
+            }
+        } else if selected == MENU_AUTO_UPDATE {
+            update::set_auto_update(!auto_update)?;
+        } else if selected == MENU_CHECK_UPDATES {
+            if let Some(tray) = state.tray_window() {
+                update::menu_clicked(tray);
             }
         } else if selected == MENU_APPEARANCE_ERROR {
             if let Err(error) = &settings.appearance {
