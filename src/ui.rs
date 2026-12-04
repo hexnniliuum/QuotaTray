@@ -16,10 +16,12 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, GetDpiForWindow,
     MDT_EFFECTIVE_DPI, SetProcessDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{PCWSTR, w};
@@ -37,8 +39,8 @@ use crate::{diagnostics, startup, update};
 
 use animation::{DashboardAnimation, PULSE_TIMER, PulseClock};
 use drawing::{
-    Font, Layout, bgra, colorref, draw_polyline, draw_text, fill_ellipse, fill_rect,
-    fill_round_rect, measure_text, stroke_round_rect,
+    Font, Layout, bgra, colorref, draw_hover_frame, draw_polyline, draw_text, fill_ellipse,
+    fill_rect, fill_round_rect, measure_text, stroke_round_rect,
 };
 use layout::{CardLayout, CardRow};
 
@@ -69,7 +71,15 @@ const MESSAGE_ROW_HEIGHT: i32 = 54;
 const ERROR_ROW_HEIGHT: i32 = 20;
 const FOOTER_HEIGHT: i32 = 40;
 /// Right edge of the usage bars; the percentage and reset columns follow.
-const BARS_RIGHT: i32 = 224;
+const BARS_RIGHT: i32 = 204;
+/// Right edge of the percentage text; the reset text ends at CARD_RIGHT.
+const PERCENT_RIGHT: i32 = 258;
+/// Left edge of the reset text column, which ends at CARD_RIGHT.
+const RESET_LEFT: i32 = PERCENT_RIGHT + 6;
+/// Gap between a footer link's text and its hover outline.
+const LINK_PAD_X: i32 = 8;
+/// Segoe MDL2 Assets "Refresh" glyph.
+const REFRESH_ICON: &str = "\u{E72C}";
 const MENU_SOURCE_BASE: usize = 1;
 const MENU_ADVANCED_SETTINGS: usize = MENU_SOURCE_BASE + Provider::COUNT * Source::ALL.len();
 const MENU_APPEARANCE_ERROR: usize = MENU_ADVANCED_SETTINGS + 1;
@@ -77,6 +87,7 @@ const MENU_START_WITH_WINDOWS: usize = MENU_APPEARANCE_ERROR + 1;
 const MENU_SHOW_IN_TRAY: usize = MENU_START_WITH_WINDOWS + 1;
 const MENU_AUTO_UPDATE: usize = MENU_SHOW_IN_TRAY + 1;
 const MENU_CHECK_UPDATES: usize = MENU_AUTO_UPDATE + 1;
+const MENU_LIGHT_THEME: usize = MENU_CHECK_UPDATES + 1;
 /// Polls the update line while the Settings menu is open.
 const MENU_TIMER: usize = 2;
 
@@ -118,11 +129,7 @@ impl DashboardMetrics {
     }
 
     fn refresh_rect(self, layout: Layout) -> RECT {
-        layout.rect(292, 16, CONTENT_RIGHT, 44)
-    }
-
-    fn theme_rect(self, layout: Layout) -> RECT {
-        layout.rect(252, 16, 280, 44)
+        layout.rect(CONTENT_RIGHT - 28, 16, CONTENT_RIGHT, 44)
     }
 
     fn provider_toggle_rect(self, provider: Provider, layout: Layout) -> RECT {
@@ -143,18 +150,40 @@ impl DashboardMetrics {
         )
     }
 
-    fn settings_rect(self, layout: Layout) -> RECT {
-        layout.rect(278, self.footer_top + 4, 330, self.footer_top + 28)
+    /// The Settings and Exit links, right-aligned and sized to their text.
+    fn footer_links(self, dc: HDC, layout: Layout) -> [(Target, RECT, &'static str); 2] {
+        let mut right = CONTENT_RIGHT;
+        [(Target::Exit, "Exit"), (Target::Settings, "Settings")].map(|(target, label)| {
+            let left = right - measure_text(dc, layout, label, Font::regular(11)) - 2 * LINK_PAD_X;
+            let rect = layout.rect(left, self.footer_top + 4, right, self.footer_top + 28);
+            right = left - 4;
+            (target, rect, label)
+        })
     }
+}
 
-    fn exit_rect(self, layout: Layout) -> RECT {
-        layout.rect(
-            338,
-            self.footer_top + 4,
-            CONTENT_RIGHT,
-            self.footer_top + 28,
-        )
-    }
+/// A clickable dashboard element; the hovered one is drawn highlighted.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Target {
+    Refresh,
+    Settings,
+    Exit,
+    Chip(Provider),
+    Reset(Provider),
+    /// The percentage of a provider's nth usage window.
+    Percent(Provider, usize),
+    /// The reset time of a provider's nth usage window.
+    ResetTime(Provider, usize),
+}
+
+/// How the dashboard presents usage windows, toggled by clicking their values.
+#[derive(Clone, Copy, Default)]
+struct View {
+    hover: Option<Target>,
+    /// Show how much of each window has elapsed instead of usage.
+    time_percent: bool,
+    /// Show the local reset date instead of the countdown.
+    reset_dates: bool,
 }
 
 pub fn run(state: Arc<SharedState>) -> windows::core::Result<()> {
@@ -304,70 +333,98 @@ unsafe extern "system" fn dashboard_proc(
             LRESULT(0)
         }
         WM_LBUTTONUP => {
-            if let Some(state) = state_from_window(hwnd) {
-                let layout = layout_for_window(hwnd);
-                let metrics = DashboardMetrics::from_state(state);
-                let x = (lparam.0 as i16) as i32;
-                let y = ((lparam.0 >> 16) as i16) as i32;
-                let dc = unsafe { GetDC(Some(hwnd)) };
-                let reset_hit = Provider::ALL.into_iter().find(|&provider| {
-                    let snapshot = state.snapshot(provider);
-                    state.is_provider_visible(provider)
-                        && CardLayout::new(&snapshot).rows.iter().any(|row| {
-                            matches!(row.content, CardRow::Resets)
-                                && point_in_rect(
-                                    x,
-                                    y,
-                                    reset_rect(
-                                        dc,
-                                        layout,
-                                        metrics.provider_top(provider) + row.top,
-                                        &reset_label(&snapshot),
-                                    ),
-                                )
-                        })
-                });
-                unsafe { ReleaseDC(Some(hwnd), dc) };
-                if let Some(provider) = reset_hit {
-                    if let Some(window) = window_state(hwnd) {
-                        resets::open(window.shared.clone(), provider);
-                    }
-                } else if point_in_rect(x, y, metrics.refresh_rect(layout)) {
-                    // The worker announces the refresh start, which begins the trace.
-                    state.request_refresh();
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
-                    };
-                } else if let Some(provider) = Provider::ALL.into_iter().find(|provider| {
-                    point_in_rect(x, y, metrics.provider_toggle_rect(*provider, layout))
-                }) {
-                    if state.toggle_provider(provider) {
-                        if let Some(tray) = state.tray_window() {
-                            unsafe { update_tray_icons(tray, state) };
-                        }
+            if let Some(window) = window_state(hwnd) {
+                let state = window.shared.as_ref();
+                let (x, y) = client_point(lparam);
+                match hit_test(hwnd, x, y) {
+                    Some(Target::Reset(provider)) => resets::open(window.shared.clone(), provider),
+                    Some(Target::Refresh) => {
+                        // The worker announces the refresh start, which begins the trace.
+                        state.request_refresh();
                         unsafe {
-                            resize_dashboard_to_content(hwnd, state);
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         };
                     }
-                } else if point_in_rect(x, y, metrics.theme_rect(layout)) {
-                    if let Err(error) = state.toggle_tray_theme() {
-                        diagnostics::event("ERROR", &error);
+                    Some(Target::Chip(provider)) => {
+                        if state.toggle_provider(provider) {
+                            if let Some(tray) = state.tray_window() {
+                                unsafe { update_tray_icons(tray, state) };
+                            }
+                            unsafe {
+                                resize_dashboard_to_content(hwnd, state);
+                                let _ = InvalidateRect(Some(hwnd), None, false);
+                            };
+                        }
                     }
-                    unsafe {
-                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    Some(target @ (Target::Percent(..) | Target::ResetTime(..))) => {
+                        let mut view = window.view.get();
+                        if matches!(target, Target::Percent(..)) {
+                            view.time_percent = !view.time_percent;
+                        } else {
+                            view.reset_dates = !view.reset_dates;
+                        }
+                        window.view.set(view);
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        };
                     }
-                } else if point_in_rect(x, y, metrics.settings_rect(layout)) {
-                    if let Err(error) = show_settings_menu(hwnd, state) {
-                        diagnostics::event("ERROR", &error);
+                    Some(Target::Settings) => {
+                        if let Err(error) = show_settings_menu(hwnd, state) {
+                            diagnostics::event("ERROR", &error);
+                        }
                     }
-                } else if point_in_rect(x, y, metrics.exit_rect(layout))
-                    && let Some(tray) = state.tray_window()
-                {
-                    unsafe { PostMessageW(Some(tray), WM_CLOSE, WPARAM(0), LPARAM(0)).ok() };
+                    Some(Target::Exit) => {
+                        if let Some(tray) = state.tray_window() {
+                            unsafe {
+                                PostMessageW(Some(tray), WM_CLOSE, WPARAM(0), LPARAM(0)).ok()
+                            };
+                        }
+                    }
+                    None => {}
                 }
             }
             LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            if let Some(window) = window_state(hwnd) {
+                let (x, y) = client_point(lparam);
+                set_hover(hwnd, window, hit_test(hwnd, x, y));
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                unsafe { TrackMouseEvent(&mut track) }.ok();
+            }
+            LRESULT(0)
+        }
+        WM_MOUSELEAVE => {
+            if let Some(window) = window_state(hwnd) {
+                set_hover(hwnd, window, None);
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // Sent before the matching WM_MOUSEMOVE, so hit-test the cursor now.
+            // Windows sends it only while the dashboard owns the mouse.
+            if (lparam.0 & 0xffff) as u32 == HTCLIENT
+                && let Some(window) = window_state(hwnd)
+            {
+                let position = unsafe { GetMessagePos() };
+                let mut point = POINT {
+                    x: (position as i16) as i32,
+                    y: ((position >> 16) as i16) as i32,
+                };
+                let hover = unsafe { ScreenToClient(hwnd, &mut point) }
+                    .as_bool()
+                    .then(|| hit_test(hwnd, point.x, point.y))
+                    .flatten();
+                set_hover(hwnd, window, hover);
+                set_cursor(hover.is_some());
+                return LRESULT(1);
+            }
+            unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_TIMER => {
             if wparam.0 == PULSE_TIMER {
@@ -394,6 +451,7 @@ unsafe extern "system" fn dashboard_proc(
                 };
                 if let Some(window) = window_state(hwnd) {
                     window.animation.borrow_mut().stop(hwnd);
+                    set_hover(hwnd, window, None);
                 }
             }
             LRESULT(0)
@@ -461,6 +519,7 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
         let start_with_windows = startup::is_enabled();
         let show_in_tray = tray_promotion::is_promoted();
         let auto_update = update::auto_update_enabled();
+        let theme = state.tray_theme();
         let toggles = [
             (
                 MENU_START_WITH_WINDOWS,
@@ -472,6 +531,11 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
                 MENU_AUTO_UPDATE,
                 w!("Update automatically"),
                 Some(auto_update),
+            ),
+            (
+                MENU_LIGHT_THEME,
+                w!("Light theme"),
+                Some(theme == TrayTheme::Light),
             ),
         ];
         for (id, label, checked) in toggles {
@@ -563,6 +627,10 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
             }
         } else if selected == MENU_AUTO_UPDATE {
             update::set_auto_update(!auto_update)?;
+        } else if selected == MENU_LIGHT_THEME {
+            // Applies the inverse of the state the menu showed. Repaints the
+            // tray icons and the dashboard through notify_ui.
+            state.set_tray_theme(theme.toggled())?;
         } else if selected == MENU_CHECK_UPDATES {
             if let Some(tray) = state.tray_window() {
                 update::menu_clicked(tray);
@@ -598,6 +666,9 @@ fn settings_menu_once(hwnd: HWND, state: &SharedState, point: POINT) -> Result<b
 struct WindowState {
     shared: Arc<SharedState>,
     animation: RefCell<DashboardAnimation>,
+    view: Cell<View>,
+    /// Clickable areas from the last paint, so hits match what is on screen.
+    targets: RefCell<Vec<(Target, RECT)>>,
 }
 
 fn attach_window_state(hwnd: HWND, lparam: LPARAM) {
@@ -606,6 +677,8 @@ fn attach_window_state(hwnd: HWND, lparam: LPARAM) {
     let state = Box::new(WindowState {
         shared: shared.clone(),
         animation: RefCell::new(DashboardAnimation::new(shared.refresh_pulse().0)),
+        view: Cell::new(View::default()),
+        targets: RefCell::new(Vec::new()),
     });
     unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(state) as isize) };
 }
@@ -1057,6 +1130,10 @@ unsafe fn paint_dashboard(hwnd: HWND, state: &SharedState) {
 fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> bool {
     let layout = layout_for_window(hwnd);
     let metrics = DashboardMetrics::from_state(state);
+    let view = window_state(hwnd)
+        .map(|window| window.view.get())
+        .unwrap_or_default();
+    let mut targets = vec![(Target::Refresh, metrics.refresh_rect(layout))];
     fill_rect(dc, client, layout.colors().background);
     unsafe { SetBkMode(dc, TRANSPARENT) };
 
@@ -1070,22 +1147,52 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
     let refreshing = state.refreshing.load(Ordering::Relaxed);
-    draw_button(
+    let colors = layout.colors();
+    let refresh_rect = metrics.refresh_rect(layout);
+    let refresh_hovered = view.hover == Some(Target::Refresh);
+    if refresh_hovered {
+        // A soft halo: the icon repeated around itself in a faint tint.
+        let halo = blend(colors.background, colors.text, 0.22);
+        for (dx, dy) in [
+            (-1, 0),
+            (1, 0),
+            (0, -1),
+            (0, 1),
+            (-1, -1),
+            (1, 1),
+            (-1, 1),
+            (1, -1),
+        ] {
+            let mut rect = refresh_rect;
+            rect.left += layout.px(dx);
+            rect.right += layout.px(dx);
+            rect.top += layout.px(dy);
+            rect.bottom += layout.px(dy);
+            draw_text(
+                dc,
+                layout,
+                rect,
+                REFRESH_ICON,
+                Font::icon(13),
+                halo,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
+    draw_text(
         dc,
-        metrics.refresh_rect(layout),
-        if refreshing { "Working…" } else { "Refresh" },
         layout,
-    );
-
-    draw_button(
-        dc,
-        metrics.theme_rect(layout),
-        if state.tray_theme() == TrayTheme::Dark {
-            "☀"
+        refresh_rect,
+        REFRESH_ICON,
+        Font::icon(13),
+        if refreshing {
+            colors.off_text
+        } else if refresh_hovered {
+            colors.text
         } else {
-            "☾"
+            colors.muted_text
         },
-        layout,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
     let clocks = window_state(hwnd)
@@ -1119,47 +1226,82 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             state.service_status(provider),
             metrics.provider_top(provider),
             layout,
+            view,
             cursor,
+            &mut targets,
         );
     }
 
     for provider in Provider::ALL {
-        let visible = state.is_provider_visible(provider);
+        targets.push((
+            Target::Chip(provider),
+            metrics.provider_toggle_rect(provider, layout),
+        ));
         draw_chip(
             dc,
             layout,
             metrics.provider_toggle_rect(provider, layout),
-            provider.name(),
-            visible,
+            provider,
+            state.is_provider_visible(provider),
+            view.hover == Some(Target::Chip(provider)),
         );
     }
-    for (rect, label) in [
-        (metrics.settings_rect(layout), "Settings"),
-        (metrics.exit_rect(layout), "Exit"),
-    ] {
+    for (target, rect, label) in metrics.footer_links(dc, layout) {
+        targets.push((target, rect));
+        let colors = layout.colors();
+        let hovered = view.hover == Some(target);
+        if hovered {
+            draw_hover_frame(dc, rect, layout.px(6), colors.button, colors.text);
+        }
         draw_text(
             dc,
             layout,
             rect,
             label,
             Font::regular(11),
-            layout.colors().muted_text,
-            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+            if hovered {
+                colors.text
+            } else {
+                colors.muted_text
+            },
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
         );
+    }
+    if let Some(window) = window_state(hwnd) {
+        let previous = window.targets.replace(targets);
+        // Hover follows mouse input only, so drop it when its element moved
+        // or vanished; the next mouse move finds the new one.
+        if let Some(hover) = view.hover {
+            let rect_of = |targets: &[(Target, RECT)]| {
+                targets
+                    .iter()
+                    .find(|(target, _)| *target == hover)
+                    .map(|(_, rect)| *rect)
+            };
+            if rect_of(&previous) != rect_of(&window.targets.borrow()) {
+                set_hover(hwnd, window, None);
+            }
+        }
     }
     cursors.iter().any(|cursor| cursor.animating)
 }
 
+/// Paints one provider card and adds its clickable areas to `targets`.
+#[allow(clippy::too_many_arguments)]
 fn paint_provider(
     dc: HDC,
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
     top: i32,
     layout: Layout,
+    view: View,
     cursor: &mut PulseCursor,
+    targets: &mut Vec<(Target, RECT)>,
 ) {
     let now = now_unix();
     let card = CardLayout::new(&snapshot);
+    let provider = snapshot.provider;
+    let mut window_index = 0;
     let card_bottom = top + card.height - CARD_GAP;
     fill_round_rect(
         dc,
@@ -1227,7 +1369,20 @@ fn paint_provider(
                 DT_LEFT | DT_SINGLELINE,
             ),
             CardRow::Window(window) => {
-                paint_window_row(dc, snapshot.provider, window, row_top, layout, cursor)
+                paint_window_row(
+                    dc,
+                    provider,
+                    window,
+                    window_index,
+                    row_top,
+                    layout,
+                    view,
+                    cursor,
+                );
+                let (percent_rect, reset_rect) = value_rects(layout, row_top);
+                targets.push((Target::Percent(provider, window_index), percent_rect));
+                targets.push((Target::ResetTime(provider, window_index), reset_rect));
+                window_index += 1;
             }
             CardRow::Models(windows) => {
                 paint_model_pills(dc, snapshot.provider, windows, row_top, layout)
@@ -1236,12 +1391,29 @@ fn paint_provider(
             CardRow::Resets => {
                 let label = reset_label(&snapshot);
                 let rect = reset_rect(dc, layout, row_top, &label);
-                let color = if resets::is_open(snapshot.provider) {
-                    layout.colors().off_text
+                let colors = layout.colors();
+                // An open chooser greys out its Reset, which ignores clicks.
+                let open = resets::is_open(provider);
+                if !open {
+                    targets.push((Target::Reset(provider), rect));
+                }
+                let color = if !open && view.hover == Some(Target::Reset(provider)) {
+                    draw_hover_frame(
+                        dc,
+                        rect,
+                        layout.px(8),
+                        colors.card,
+                        provider_accent(provider, layout),
+                    );
+                    colors.text
                 } else {
-                    layout.colors().dim_text
+                    stroke_round_rect(dc, rect, layout.px(8), colors.button_border);
+                    if open {
+                        colors.off_text
+                    } else {
+                        colors.dim_text
+                    }
                 };
-                stroke_round_rect(dc, rect, layout.px(8), layout.colors().button_border);
                 draw_text(
                     dc,
                     layout,
@@ -1289,16 +1461,20 @@ fn paint_provider(
 }
 
 /// A usage window: label, the usage bar with the elapsed-time bar beneath it,
-/// the percentage, and the time until reset.
+/// the percentage, and the reset time. The last two toggle on click.
+#[allow(clippy::too_many_arguments)]
 fn paint_window_row(
     dc: HDC,
     provider: Provider,
     window: &UsageWindow,
+    index: usize,
     top: i32,
     layout: Layout,
+    view: View,
     cursor: &mut PulseCursor,
 ) {
     let now = now_unix();
+    let colors = layout.colors();
     let applicable = window.is_applicable(now);
     let percentage = if applicable { window.used_percent } else { 0.0 };
     let label = if applicable {
@@ -1315,46 +1491,120 @@ fn paint_window_row(
         layout.rect(CARD_LEFT, top + 4, BARS_RIGHT, top + 20),
         label,
         Font::regular(12),
-        layout.colors().text,
+        colors.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
     let track = layout.rect(CARD_LEFT, top + 25, BARS_RIGHT, top + 30);
-    let fill_end = paint_meter(dc, track, percentage, color, layout.colors().card);
+    let fill_end = paint_meter(dc, track, percentage, color, colors.card);
     if let Some(elapsed) = window.elapsed_percent(now).filter(|_| applicable) {
         let elapsed_track = layout.rect(CARD_LEFT, top + 34, BARS_RIGHT, top + 36);
         paint_meter(
             dc,
             elapsed_track,
             elapsed,
-            blend(layout.colors().card, layout.colors().elapsed, 0.5),
-            layout.colors().card,
+            blend(colors.card, colors.elapsed, 0.5),
+            colors.card,
         );
     }
+    if view.time_percent {
+        draw_text(
+            dc,
+            layout,
+            layout.rect(BARS_RIGHT, top + 4, PERCENT_RIGHT, top + 16),
+            "elapsed",
+            Font::regular(9),
+            colors.dim_text,
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+    let (percent, reset) = window_values(window, view, now);
+    let (percent_rect, reset_rect) = value_rects(layout, top);
+    let accent = provider_accent(provider, layout);
+    // Hovered values light up in a tint of the provider's color.
+    let lit = blend(colors.text, accent, 0.7);
+    let percent_hovered = view.hover == Some(Target::Percent(provider, index));
+    let reset_hovered = view.hover == Some(Target::ResetTime(provider, index));
     draw_text(
         dc,
         layout,
-        layout.rect(BARS_RIGHT + 12, top + 18, BARS_RIGHT + 56, top + 34),
-        &format!("{:.0}%", percentage),
+        percent_rect,
+        &percent,
         Font::bold(13),
-        layout.colors().text,
+        if percent_hovered {
+            lit
+        } else if view.time_percent {
+            colors.elapsed
+        } else {
+            colors.text
+        },
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
-    let countdown = format_countdown(window.resets_at_unix, now);
-    let countdown = match countdown.strip_prefix("resets in ") {
-        Some(remaining) => remaining,
-        None if window.resets_at_unix.is_none() => "no reset",
-        None => countdown.as_str(),
-    };
+    // One pixel lower so the smaller text shares the percentage's baseline.
+    let mut reset_text = reset_rect;
+    reset_text.top += layout.px(1);
+    reset_text.bottom += layout.px(1);
     draw_text(
         dc,
         layout,
-        layout.rect(BARS_RIGHT + 68, top + 20, CARD_RIGHT, top + 34),
-        countdown,
+        reset_text,
+        &reset,
         Font::regular(11),
-        layout.colors().dim_text,
+        if reset_hovered { lit } else { colors.dim_text },
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
     paint_trace(dc, track, fill_end, color, layout, cursor);
+}
+
+/// The percentage and reset time a usage window row shows in `view`.
+fn window_values(window: &UsageWindow, view: View, now: i64) -> (String, String) {
+    let applicable = window.is_applicable(now);
+    let percent = if view.time_percent {
+        window
+            .elapsed_percent(now)
+            .filter(|_| applicable)
+            .map_or_else(|| "–".to_string(), |elapsed| format!("{elapsed:.0}%"))
+    } else {
+        format!("{:.0}%", if applicable { window.used_percent } else { 0.0 })
+    };
+    let reset = match window.resets_at_unix {
+        None => "no reset".to_string(),
+        Some(reset) if view.reset_dates => {
+            short_local_date(reset).unwrap_or_else(|| countdown_text(window, now))
+        }
+        Some(_) => countdown_text(window, now),
+    };
+    (percent, reset)
+}
+
+/// The clickable percentage and reset-time columns of a usage window row.
+/// They are fixed, so a click lands on what was painted even after the
+/// text changes width.
+fn value_rects(layout: Layout, top: i32) -> (RECT, RECT) {
+    (
+        layout.rect(BARS_RIGHT + 6, top + 16, PERCENT_RIGHT, top + 36),
+        layout.rect(RESET_LEFT, top + 16, CARD_RIGHT, top + 36),
+    )
+}
+
+fn countdown_text(window: &UsageWindow, now: i64) -> String {
+    let countdown = format_countdown(window.resets_at_unix, now);
+    match countdown.strip_prefix("resets in ") {
+        Some(remaining) => remaining.to_string(),
+        None => countdown,
+    }
+}
+
+/// Formats a reset time as local `yy-mm-dd hh:mm`.
+fn short_local_date(unix: i64) -> Option<String> {
+    let local = resets::local_time(unix)?;
+    Some(format!(
+        "{:02}-{:02}-{:02} {:02}:{:02}",
+        local.wYear % 100,
+        local.wMonth,
+        local.wDay,
+        local.wHour,
+        local.wMinute
+    ))
 }
 
 /// Fills a bar and returns the device-pixel x where the fill ends.
@@ -1513,35 +1763,73 @@ fn paint_extra_usage(dc: HDC, budget: &ExtraUsageBudget, top: i32, layout: Layou
     );
 }
 
-fn draw_button(dc: HDC, rect: RECT, label: &str, layout: Layout) {
-    fill_round_rect(dc, rect, layout.px(6), layout.colors().button);
-    draw_text(
-        dc,
-        layout,
-        rect,
-        label,
-        Font::regular(12),
-        layout.colors().text,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-}
-
-fn draw_chip(dc: HDC, layout: Layout, rect: RECT, label: &str, on: bool) {
-    fill_round_rect(dc, rect, rect.bottom - rect.top, layout.colors().chip);
+/// A provider's show/hide chip; struck through while hidden.
+fn draw_chip(dc: HDC, layout: Layout, rect: RECT, provider: Provider, on: bool, hovered: bool) {
+    let colors = layout.colors();
+    let radius = rect.bottom - rect.top;
+    if hovered {
+        let accent = if on {
+            provider_accent(provider, layout)
+        } else {
+            colors.off_text
+        };
+        draw_hover_frame(dc, rect, radius, colors.chip, accent);
+    } else {
+        fill_round_rect(dc, rect, radius, colors.chip);
+    }
     let font = Font::regular(11);
     draw_text(
         dc,
         layout,
         rect,
-        label,
+        provider.name(),
         if on { font } else { font.strikeout() },
-        if on {
-            layout.colors().soft_text
-        } else {
-            layout.colors().off_text
+        match (on, hovered) {
+            (_, true) => colors.text,
+            (true, false) => colors.soft_text,
+            (false, false) => colors.off_text,
         },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
+}
+
+/// The provider's own color, used for hover highlights on its elements.
+fn provider_accent(provider: Provider, layout: Layout) -> Rgb {
+    layout
+        .theme
+        .dashboard_usage_color(palette::usage_level_color(provider, 0.0))
+}
+
+/// Finds the clickable element painted under a client-area point.
+fn hit_test(hwnd: HWND, x: i32, y: i32) -> Option<Target> {
+    window_state(hwnd)?
+        .targets
+        .borrow()
+        .iter()
+        .find(|(_, rect)| point_in_rect(x, y, *rect))
+        .map(|(target, _)| *target)
+}
+
+fn set_hover(hwnd: HWND, window: &WindowState, hover: Option<Target>) {
+    let mut view = window.view.get();
+    if view.hover != hover {
+        view.hover = hover;
+        window.view.set(view);
+        unsafe {
+            let _ = InvalidateRect(Some(hwnd), None, false);
+        };
+    }
+}
+
+/// Shows the hand cursor over a clickable element, otherwise the arrow.
+fn set_cursor(clickable: bool) {
+    if let Ok(cursor) = unsafe { LoadCursorW(None, if clickable { IDC_HAND } else { IDC_ARROW }) } {
+        unsafe { SetCursor(Some(cursor)) };
+    }
+}
+
+fn client_point(lparam: LPARAM) -> (i32, i32) {
+    ((lparam.0 as i16) as i32, ((lparam.0 >> 16) as i16) as i32)
 }
 
 fn layout_for_window(hwnd: HWND) -> Layout {

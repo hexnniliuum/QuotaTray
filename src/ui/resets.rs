@@ -904,6 +904,15 @@ fn expiry_label(expiry: Option<i64>, known: bool, now: i64) -> String {
 }
 
 fn local_date(unix: i64) -> Option<String> {
+    let local = local_time(unix)?;
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
+    ))
+}
+
+/// Converts a Unix time to the user's local calendar time.
+pub(super) fn local_time(unix: i64) -> Option<SYSTEMTIME> {
     let ticks = u64::try_from(unix.checked_add(11_644_473_600)?)
         .ok()?
         .checked_mul(10_000_000)?;
@@ -917,10 +926,7 @@ fn local_date(unix: i64) -> Option<String> {
         FileTimeToSystemTime(&file, &mut utc).ok()?;
         SystemTimeToTzSpecificLocalTimeEx(None, &utc, &mut local).ok()?;
     }
-    Some(format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}",
-        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
-    ))
+    Some(local)
 }
 
 #[cfg(test)]
