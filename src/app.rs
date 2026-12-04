@@ -95,14 +95,14 @@ impl SharedState {
         self.appearance.lock().unwrap().tray_theme
     }
 
-    pub fn toggle_tray_theme(&self) -> Result<(), String> {
+    pub fn set_tray_theme(&self, theme: TrayTheme) -> Result<(), String> {
         let mut current = self.appearance.lock().unwrap();
         let mut settings = Settings::load()?;
         settings
             .appearance
             .as_mut()
             .map_err(|error| error.clone())?
-            .tray_theme = current.tray_theme.toggled();
+            .tray_theme = theme;
         settings.save()?;
         *current = settings.appearance?;
         self.notify_ui();

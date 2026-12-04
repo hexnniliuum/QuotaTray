@@ -1,8 +1,8 @@
 use windows::Win32::Foundation::{COLORREF, POINT, RECT};
 use windows::Win32::Graphics::Gdi::*;
-use windows::core::w;
+use windows::core::{PCWSTR, w};
 
-use crate::palette::{self, Rgb, TrayTheme};
+use crate::palette::{self, Rgb, TrayTheme, blend};
 
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
@@ -31,6 +31,7 @@ impl Layout {
 
 #[derive(Clone, Copy)]
 pub(super) struct Font {
+    face: PCWSTR,
     size: i32,
     weight: FONT_WEIGHT,
     strikeout: bool,
@@ -39,6 +40,7 @@ pub(super) struct Font {
 impl Font {
     pub(super) const fn regular(size: i32) -> Self {
         Self {
+            face: w!("Segoe UI"),
             size,
             weight: FW_NORMAL,
             strikeout: false,
@@ -47,6 +49,7 @@ impl Font {
 
     pub(super) const fn semibold(size: i32) -> Self {
         Self {
+            face: w!("Segoe UI"),
             size,
             weight: FW_SEMIBOLD,
             strikeout: false,
@@ -55,8 +58,19 @@ impl Font {
 
     pub(super) const fn bold(size: i32) -> Self {
         Self {
+            face: w!("Segoe UI"),
             size,
             weight: FW_BOLD,
+            strikeout: false,
+        }
+    }
+
+    /// The Windows icon font; text is a Segoe MDL2 Assets code point.
+    pub(super) const fn icon(size: i32) -> Self {
+        Self {
+            face: w!("Segoe MDL2 Assets"),
+            size,
+            weight: FW_NORMAL,
             strikeout: false,
         }
     }
@@ -85,7 +99,7 @@ pub(super) fn create_font(layout: Layout, font: Font) -> HFONT {
             CLIP_DEFAULT_PRECIS,
             CLEARTYPE_QUALITY,
             DEFAULT_PITCH.0 as u32,
-            w!("Segoe UI"),
+            font.face,
         )
     }
 }
@@ -175,6 +189,13 @@ pub(super) fn stroke_round_rect(dc: HDC, rect: RECT, radius: i32, color: Rgb) {
         SelectObject(dc, old_pen);
         let _ = DeleteObject(pen.into());
     }
+}
+
+/// Paints the hover state of a bordered element: `fill` tinted toward
+/// `accent`, outlined in `accent`.
+pub(super) fn draw_hover_frame(dc: HDC, rect: RECT, radius: i32, fill: Rgb, accent: Rgb) {
+    fill_round_rect(dc, rect, radius, blend(fill, accent, 0.12));
+    stroke_round_rect(dc, rect, radius, blend(fill, accent, 0.75));
 }
 
 pub(super) fn fill_ellipse(dc: HDC, rect: RECT, color: Rgb) {
