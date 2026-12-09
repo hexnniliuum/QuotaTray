@@ -1064,6 +1064,7 @@ unsafe fn toggle_dashboard(owner: HWND, state: &SharedState) {
         let _ = SetForegroundWindow(dashboard);
         let _ = InvalidateRect(Some(dashboard), None, false);
     }
+    state.request_antigravity_on_open();
 }
 
 unsafe fn resize_dashboard_to_content(hwnd: HWND, state: &SharedState) {
