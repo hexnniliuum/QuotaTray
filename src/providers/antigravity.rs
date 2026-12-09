@@ -7,6 +7,7 @@ use crate::process::{self, OutputError};
 use crate::settings::{ProviderSettings, Source, try_sources};
 use crate::wsl;
 
+const SIGN_IN_NEEDED: &str = "Sign-in or verification needed. Run agy, then refresh.";
 const TIMEOUT: Duration = Duration::from_secs(20);
 const FIVE_HOURS: i64 = 5 * 60 * 60;
 const SEVEN_DAYS: i64 = 7 * 24 * 60 * 60;
@@ -31,9 +32,7 @@ pub fn refresh(config: &ProviderSettings) -> Result<ProviderSnapshot, String> {
             Ok((status, _)) if source == Source::Wsl && status.code() == Some(127) => {
                 return Err(not_found());
             }
-            Ok(_) => {
-                return Err("Sign-in or verification needed. Run agy, then refresh.".into());
-            }
+            Ok(_) => return Err(SIGN_IN_NEEDED.to_string()),
             Err(OutputError::Spawn) => return Err(not_found()),
             Err(OutputError::TimedOut) => return Err("agy usage timed out.".to_string()),
             Err(OutputError::Read) => return Err("agy usage output could not be read.".into()),
@@ -41,6 +40,14 @@ pub fn refresh(config: &ProviderSettings) -> Result<ProviderSnapshot, String> {
         let value: Value = serde_json::from_slice(&output)
             .map_err(|_| "agy usage returned invalid JSON.".to_string())?;
         parse_usage(&value, now_unix())
+    })
+    // The card shows one line, so the sign-in step wins over other sources' errors.
+    .map_err(|error| {
+        if error.contains(SIGN_IN_NEEDED) {
+            SIGN_IN_NEEDED.to_string()
+        } else {
+            error
+        }
     })
 }
 

@@ -47,8 +47,6 @@ pub struct SharedState {
     refresh_pulse: AtomicU64,
     /// Counts usage failures per provider so a timer hides only its own error.
     error_serials: [AtomicU64; Provider::COUNT],
-    /// When the last Antigravity read started and whether it failed.
-    antigravity_read: Mutex<Option<(Instant, bool)>>,
 }
 
 impl SharedState {
@@ -69,7 +67,6 @@ impl SharedState {
             icon_handles: Mutex::new([None; Provider::COUNT]),
             refresh_pulse: AtomicU64::new(0),
             error_serials: std::array::from_fn(|_| AtomicU64::new(0)),
-            antigravity_read: Mutex::new(None),
         });
         (state, refresh_rx)
     }
@@ -140,16 +137,6 @@ impl SharedState {
         }
     }
 
-    /// Whether Antigravity may refresh without a manual refresh: never after a
-    /// failure, otherwise once `min_gap` has passed since the last read.
-    fn antigravity_due(&self, min_gap: Duration) -> bool {
-        match *self.antigravity_read.lock().unwrap() {
-            None => true,
-            Some((_, true)) => false,
-            Some((started, false)) => started.elapsed() >= min_gap,
-        }
-    }
-
     pub fn request_quit(&self) {
         let _ = self.refresh_tx.send(RefreshCommand::Quit);
     }
@@ -177,15 +164,15 @@ impl SharedState {
     }
 
     /// `scheduled` is the next full refresh when one is already planned;
-    /// otherwise it follows this one by the refresh interval.
+    /// otherwise it follows this one by the refresh interval. Returns whether
+    /// the refresh failed.
     fn refresh_usage(
         self: &Arc<Self>,
         provider: Provider,
         previous_config: &mut Option<ProviderSettings>,
         scheduled: Option<Instant>,
-    ) {
+    ) -> bool {
         diagnostics::event("INFO", &format!("refreshing {} usage", provider.name()));
-        let started = Instant::now();
         let result = self.read_usage(provider, previous_config);
         let mut snapshots = self.snapshots.lock().unwrap();
         let target = &mut snapshots[provider.index()];
@@ -208,14 +195,14 @@ impl SharedState {
         if target.from_session_history && !was_saved {
             diagnostics::event("INFO", &format!("showing saved {} usage", provider.name()));
         }
-        if provider == Provider::Antigravity {
-            *self.antigravity_read.lock().unwrap() = Some((started, target.error.is_some()));
-        } else if target.error.is_some() {
-            // Antigravity keeps its error, since it waits for a manual refresh.
+        let failed = target.error.is_some();
+        // Antigravity keeps its error, since it waits for a manual refresh.
+        if failed && provider != Provider::Antigravity {
             self.hide_error_later(provider);
         }
         drop(snapshots);
         self.notify_ui();
+        failed
     }
 
     fn hide_error_later(self: &Arc<Self>, provider: Provider) {
@@ -337,6 +324,16 @@ fn apply_usage(
     }
 }
 
+/// Whether Antigravity may refresh given when its last read started and
+/// whether it failed: never after a failure, otherwise once `min_gap` passed.
+fn antigravity_due(last_read: Option<(Instant, bool)>, min_gap: Duration) -> bool {
+    match last_read {
+        None => true,
+        Some((_, true)) => false,
+        Some((started, false)) => started.elapsed() >= min_gap,
+    }
+}
+
 fn window(handle: &AtomicIsize) -> Option<HWND> {
     let value = handle.load(Ordering::Relaxed);
     (value != 0).then_some(HWND(value as *mut _))
@@ -350,8 +347,10 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 std::array::from_fn(|_| None);
             let mut appearance_error = None;
             let mut command = RefreshCommand::RefreshAll;
-            // Startup and timer refreshes, as opposed to ones the user asked for.
-            let mut scheduled = true;
+            // How long since the last Antigravity read this refresh requires;
+            // None for the refresh button, which also retries after a failure.
+            let mut antigravity_gap = Some(ANTIGRAVITY_INTERVAL);
+            let mut antigravity_read: Option<(Instant, bool)> = None;
             let mut refresh_count: u64 = 0;
             let mut next_scheduled = Instant::now();
             loop {
@@ -368,7 +367,8 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 };
                 diagnostics::event("INFO", &format!("{kind} refresh started"));
                 refresh_count += 1;
-                let skip_antigravity = scheduled && !state.antigravity_due(ANTIGRAVITY_INTERVAL);
+                let skip_antigravity =
+                    antigravity_gap.is_some_and(|gap| !antigravity_due(antigravity_read, gap));
                 let mut scope = only.map_or(
                     state.visible_providers.load(Ordering::Relaxed),
                     |provider| 1 << provider.index(),
@@ -412,11 +412,15 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                     if !state.is_provider_visible(provider) {
                         continue;
                     }
-                    state.refresh_usage(
+                    let started = Instant::now();
+                    let failed = state.refresh_usage(
                         provider,
                         &mut previous_config[provider.index()],
                         only.map(|_| next_scheduled),
                     );
+                    if provider == Provider::Antigravity {
+                        antigravity_read = Some((started, failed));
+                    }
                 }
                 // A shown card's refresh keeps the other providers' schedule.
                 if only.is_none() {
@@ -427,26 +431,38 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 state.notify_ui();
                 diagnostics::event("INFO", &format!("{kind} refresh finished"));
 
-                (command, scheduled) = loop {
+                (command, antigravity_gap) = loop {
                     let next = match receiver
                         .recv_timeout(next_scheduled.saturating_duration_since(Instant::now()))
                     {
-                        Ok(command) => (command, false),
-                        Err(mpsc::RecvTimeoutError::Timeout) => (RefreshCommand::RefreshAll, true),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => (RefreshCommand::Quit, false),
+                        Ok(RefreshCommand::RefreshAll) => (RefreshCommand::RefreshAll, None),
+                        Ok(RefreshCommand::RefreshUsage) => {
+                            (RefreshCommand::RefreshUsage, Some(Duration::ZERO))
+                        }
+                        Ok(command) => (command, Some(ANTIGRAVITY_OPEN_GAP)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            (RefreshCommand::RefreshAll, Some(ANTIGRAVITY_INTERVAL))
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => (RefreshCommand::Quit, None),
                     };
-                    // Queued shown-card refreshes never hold back a due full refresh,
-                    // which covers the shown card too.
-                    if matches!(next.0, RefreshCommand::RefreshShown(_))
-                        && Instant::now() >= next_scheduled
-                    {
-                        break (RefreshCommand::RefreshAll, true);
+                    if let RefreshCommand::RefreshShown(provider) = next.0 {
+                        if provider == Provider::Antigravity
+                            && !antigravity_due(antigravity_read, ANTIGRAVITY_OPEN_GAP)
+                        {
+                            continue;
+                        }
+                        // Queued shown-card refreshes never hold back a due full
+                        // refresh, which covers the shown card too.
+                        if Instant::now() >= next_scheduled {
+                            let gap = if provider == Provider::Antigravity {
+                                ANTIGRAVITY_OPEN_GAP
+                            } else {
+                                ANTIGRAVITY_INTERVAL
+                            };
+                            break (RefreshCommand::RefreshAll, Some(gap));
+                        }
                     }
-                    if !matches!(next.0, RefreshCommand::RefreshShown(Provider::Antigravity))
-                        || state.antigravity_due(ANTIGRAVITY_OPEN_GAP)
-                    {
-                        break next;
-                    }
+                    break next;
                 };
             }
             diagnostics::event("INFO", "usage refresh worker stopped");
