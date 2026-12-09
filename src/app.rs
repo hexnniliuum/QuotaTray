@@ -13,6 +13,11 @@ use crate::{diagnostics, providers, service_status, visibility};
 
 pub const WM_USAGE_UPDATED: u32 = 0x8001;
 pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
+/// agy signs in to Google on every read, so Antigravity refreshes less often
+/// than the other providers, and a failure waits for a manual refresh.
+const ANTIGRAVITY_INTERVAL: Duration = Duration::from_secs(60 * 60);
+/// The shortest gap before opening the dashboard refreshes Antigravity again.
+const ANTIGRAVITY_OPEN_GAP: Duration = Duration::from_secs(10 * 60);
 /// How long a failed usage refresh stays on its card unless a success replaces it first.
 const ERROR_DISPLAY: Duration = Duration::from_secs(10);
 
@@ -42,6 +47,8 @@ pub struct SharedState {
     refresh_pulse: AtomicU64,
     /// Counts usage failures per provider so a timer hides only its own error.
     error_serials: [AtomicU64; Provider::COUNT],
+    /// When the last Antigravity read started and whether it failed.
+    antigravity_read: Mutex<Option<(Instant, bool)>>,
 }
 
 impl SharedState {
@@ -62,6 +69,7 @@ impl SharedState {
             icon_handles: Mutex::new([None; Provider::COUNT]),
             refresh_pulse: AtomicU64::new(0),
             error_serials: std::array::from_fn(|_| AtomicU64::new(0)),
+            antigravity_read: Mutex::new(None),
         });
         (state, refresh_rx)
     }
@@ -123,6 +131,25 @@ impl SharedState {
         (pulse >> 8, pulse as u8)
     }
 
+    /// Called when the dashboard opens; the worker skips it unless Antigravity is due.
+    pub fn request_antigravity_on_open(&self) {
+        if self.is_provider_visible(Provider::Antigravity) {
+            let _ = self
+                .refresh_tx
+                .send(RefreshCommand::RefreshShown(Provider::Antigravity));
+        }
+    }
+
+    /// Whether Antigravity may refresh without a manual refresh: never after a
+    /// failure, otherwise once `min_gap` has passed since the last read.
+    fn antigravity_due(&self, min_gap: Duration) -> bool {
+        match *self.antigravity_read.lock().unwrap() {
+            None => true,
+            Some((_, true)) => false,
+            Some((started, false)) => started.elapsed() >= min_gap,
+        }
+    }
+
     pub fn request_quit(&self) {
         let _ = self.refresh_tx.send(RefreshCommand::Quit);
     }
@@ -158,6 +185,7 @@ impl SharedState {
         scheduled: Option<Instant>,
     ) {
         diagnostics::event("INFO", &format!("refreshing {} usage", provider.name()));
+        let started = Instant::now();
         let result = self.read_usage(provider, previous_config);
         let mut snapshots = self.snapshots.lock().unwrap();
         let target = &mut snapshots[provider.index()];
@@ -180,7 +208,10 @@ impl SharedState {
         if target.from_session_history && !was_saved {
             diagnostics::event("INFO", &format!("showing saved {} usage", provider.name()));
         }
-        if target.error.is_some() {
+        if provider == Provider::Antigravity {
+            *self.antigravity_read.lock().unwrap() = Some((started, target.error.is_some()));
+        } else if target.error.is_some() {
+            // Antigravity keeps its error, since it waits for a manual refresh.
             self.hide_error_later(provider);
         }
         drop(snapshots);
@@ -319,6 +350,8 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 std::array::from_fn(|_| None);
             let mut appearance_error = None;
             let mut command = RefreshCommand::RefreshAll;
+            // Startup and timer refreshes, as opposed to ones the user asked for.
+            let mut scheduled = true;
             let mut refresh_count: u64 = 0;
             let mut next_scheduled = Instant::now();
             loop {
@@ -335,10 +368,14 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 };
                 diagnostics::event("INFO", &format!("{kind} refresh started"));
                 refresh_count += 1;
-                let scope = only.map_or(
+                let skip_antigravity = scheduled && !state.antigravity_due(ANTIGRAVITY_INTERVAL);
+                let mut scope = only.map_or(
                     state.visible_providers.load(Ordering::Relaxed),
                     |provider| 1 << provider.index(),
                 );
+                if skip_antigravity {
+                    scope &= !(1 << Provider::Antigravity.index());
+                }
                 state
                     .refresh_pulse
                     .store((refresh_count << 8) | u64::from(scope), Ordering::Relaxed);
@@ -364,6 +401,7 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 for provider in Provider::ALL {
                     if !state.is_provider_visible(provider)
                         || only.is_some_and(|only| only != provider)
+                        || (skip_antigravity && provider == Provider::Antigravity)
                     {
                         continue;
                     }
@@ -389,20 +427,27 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 state.notify_ui();
                 diagnostics::event("INFO", &format!("{kind} refresh finished"));
 
-                command = match receiver
-                    .recv_timeout(next_scheduled.saturating_duration_since(Instant::now()))
-                {
-                    Ok(command) => command,
-                    Err(mpsc::RecvTimeoutError::Timeout) => RefreshCommand::RefreshAll,
-                    Err(mpsc::RecvTimeoutError::Disconnected) => RefreshCommand::Quit,
+                (command, scheduled) = loop {
+                    let next = match receiver
+                        .recv_timeout(next_scheduled.saturating_duration_since(Instant::now()))
+                    {
+                        Ok(command) => (command, false),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (RefreshCommand::RefreshAll, true),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => (RefreshCommand::Quit, false),
+                    };
+                    // Queued shown-card refreshes never hold back a due full refresh,
+                    // which covers the shown card too.
+                    if matches!(next.0, RefreshCommand::RefreshShown(_))
+                        && Instant::now() >= next_scheduled
+                    {
+                        break (RefreshCommand::RefreshAll, true);
+                    }
+                    if !matches!(next.0, RefreshCommand::RefreshShown(Provider::Antigravity))
+                        || state.antigravity_due(ANTIGRAVITY_OPEN_GAP)
+                    {
+                        break next;
+                    }
                 };
-                // Queued shown-card refreshes never hold back a due full refresh,
-                // which covers the shown card too.
-                if matches!(command, RefreshCommand::RefreshShown(_))
-                    && Instant::now() >= next_scheduled
-                {
-                    command = RefreshCommand::RefreshAll;
-                }
             }
             diagnostics::event("INFO", "usage refresh worker stopped");
         })
