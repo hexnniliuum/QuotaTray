@@ -18,6 +18,8 @@ pub const REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const ANTIGRAVITY_INTERVAL: Duration = Duration::from_secs(60 * 60);
 /// The shortest gap before opening the dashboard refreshes Antigravity again.
 const ANTIGRAVITY_OPEN_GAP: Duration = Duration::from_secs(10 * 60);
+/// The read was discarded for a newer source, which is already queued.
+const SOURCE_CHANGED: &str = "Source settings changed. Refreshing the selected source.";
 /// How long a failed usage refresh stays on its card unless a success replaces it first.
 const ERROR_DISPLAY: Duration = Duration::from_secs(10);
 
@@ -165,7 +167,7 @@ impl SharedState {
 
     /// `scheduled` is the next full refresh when one is already planned;
     /// otherwise it follows this one by the refresh interval. Returns whether
-    /// the refresh failed.
+    /// the refresh failed, not counting a read discarded for a source change.
     fn refresh_usage(
         self: &Arc<Self>,
         provider: Provider,
@@ -195,11 +197,14 @@ impl SharedState {
         if target.from_session_history && !was_saved {
             diagnostics::event("INFO", &format!("showing saved {} usage", provider.name()));
         }
-        let failed = target.error.is_some();
         // Antigravity keeps its error, since it waits for a manual refresh.
-        if failed && provider != Provider::Antigravity {
+        if target.error.is_some() && provider != Provider::Antigravity {
             self.hide_error_later(provider);
         }
+        let failed = target
+            .error
+            .as_deref()
+            .is_some_and(|error| error != SOURCE_CHANGED);
         drop(snapshots);
         self.notify_ui();
         failed
@@ -243,7 +248,7 @@ impl SharedState {
         }
         self.clear_snapshot(provider);
         self.request_usage_refresh();
-        Err("Source settings changed. Refreshing the selected source.".into())
+        Err(SOURCE_CHANGED.into())
     }
 
     /// Points every rate-limit countdown at the next full refresh, which
