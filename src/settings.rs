@@ -84,6 +84,9 @@ pub fn default_directory(provider: Provider) -> &'static str {
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub providers: [ProviderSettings; Provider::COUNT],
+    /// Whether each provider's usage is read on a schedule. Kept out of
+    /// `ProviderSettings`, whose changes reset the card and abort reads.
+    pub auto_refresh: [bool; Provider::COUNT],
     pub appearance: Result<Appearance, String>,
 }
 
@@ -91,6 +94,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             providers: std::array::from_fn(|_| ProviderSettings::default()),
+            auto_refresh: [true; Provider::COUNT],
             appearance: Ok(Appearance::default()),
         }
     }
@@ -133,6 +137,7 @@ impl Settings {
                     "distro",
                     "windows_config_dir",
                     "wsl_config_dir",
+                    "auto_refresh",
                     // Per-provider colors were removed; older configs still carry them.
                     "colors",
                 ]
@@ -182,6 +187,11 @@ impl Settings {
                 return Err(invalid());
             }
             settings.providers[provider.index()] = config;
+            settings.auto_refresh[provider.index()] = match fields.get("auto_refresh") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(value)) => *value,
+                _ => return Err(invalid()),
+            };
         }
         settings.appearance = Appearance::parse(&root);
         Ok(settings)
@@ -208,6 +218,7 @@ impl Settings {
                 "distro": config.distro,
                 "windows_config_dir": config.windows_config_dir,
                 "wsl_config_dir": config.wsl_config_dir,
+                "auto_refresh": self.auto_refresh[provider.index()],
             });
             if provider == Provider::Antigravity
                 && let Some(fields) = root[provider.key()].as_object_mut()
@@ -301,6 +312,18 @@ mod tests {
         assert!(settings.appearance.is_err());
         settings.providers[0].source = Source::Windows;
         assert!(settings.to_json().is_err());
+    }
+
+    #[test]
+    fn auto_refresh_defaults_on_and_survives_saving() {
+        let settings = Settings::parse(r#"{"claude":{"source":"wsl"}}"#).unwrap();
+        assert_eq!(settings.auto_refresh, [true; Provider::COUNT]);
+        let mut settings = Settings::parse(r#"{"antigravity":{"auto_refresh":false}}"#).unwrap();
+        assert_eq!(settings.auto_refresh, [true, true, false]);
+        settings.providers[0].source = Source::Wsl;
+        let loaded = Settings::parse(&settings.to_json().unwrap().to_string()).unwrap();
+        assert_eq!(loaded.auto_refresh, [true, true, false]);
+        assert!(Settings::parse(r#"{"codex":{"auto_refresh":"no"}}"#).is_err());
     }
 
     #[test]

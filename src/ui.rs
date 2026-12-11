@@ -80,6 +80,8 @@ const RESET_LEFT: i32 = PERCENT_RIGHT + 6;
 const LINK_PAD_X: i32 = 8;
 /// Segoe MDL2 Assets "Refresh" glyph.
 const REFRESH_ICON: &str = "\u{E72C}";
+/// Segoe MDL2 Assets "Sync" glyph, the per-card auto refresh toggle.
+const AUTO_REFRESH_ICON: &str = "\u{E895}";
 const MENU_SOURCE_BASE: usize = 1;
 const MENU_ADVANCED_SETTINGS: usize = MENU_SOURCE_BASE + Provider::COUNT * Source::ALL.len();
 const MENU_APPEARANCE_ERROR: usize = MENU_ADVANCED_SETTINGS + 1;
@@ -169,6 +171,8 @@ enum Target {
     Settings,
     Exit,
     Chip(Provider),
+    /// Turns a provider's scheduled refreshes on or off.
+    AutoRefresh(Provider),
     Reset(Provider),
     /// The percentage of a provider's nth usage window.
     Percent(Provider, usize),
@@ -355,6 +359,14 @@ unsafe extern "system" fn dashboard_proc(
                                 let _ = InvalidateRect(Some(hwnd), None, false);
                             };
                         }
+                    }
+                    Some(Target::AutoRefresh(provider)) => {
+                        if let Err(error) = state.toggle_auto_refresh(provider) {
+                            diagnostics::event("ERROR", &error);
+                        }
+                        unsafe {
+                            let _ = InvalidateRect(Some(hwnd), None, false);
+                        };
                     }
                     Some(target @ (Target::Percent(..) | Target::ResetTime(..))) => {
                         let mut view = window.view.get();
@@ -1225,6 +1237,7 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             dc,
             state.snapshot(provider),
             state.service_status(provider),
+            state.is_auto_refresh(provider),
             metrics.provider_top(provider),
             layout,
             view,
@@ -1293,6 +1306,7 @@ fn paint_provider(
     dc: HDC,
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
+    auto_refresh: bool,
     top: i32,
     layout: Layout,
     view: View,
@@ -1338,7 +1352,7 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(dot_left + 11, 250),
+            header_rect(dot_left + 11, 230),
             service_status.label(),
             Font::regular(11),
             layout.colors().muted_text,
@@ -1349,13 +1363,23 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(250, CARD_RIGHT),
+            header_rect(230, CARD_RIGHT - 22),
             &snapshot.freshness_label(now),
             Font::regular(11),
             layout.colors().dim_text,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
+    let toggle_rect = header_rect(CARD_RIGHT - 18, CARD_RIGHT);
+    targets.push((Target::AutoRefresh(provider), toggle_rect));
+    draw_auto_refresh_toggle(
+        dc,
+        layout,
+        toggle_rect,
+        provider,
+        auto_refresh,
+        view.hover == Some(Target::AutoRefresh(provider)),
+    );
 
     for row in card.rows {
         let row_top = top + row.top;
@@ -1434,7 +1458,11 @@ fn paint_provider(
                     CARD_RIGHT,
                     row_top + MESSAGE_ROW_HEIGHT,
                 ),
-                "Waiting for usage...",
+                if auto_refresh {
+                    "Waiting for usage..."
+                } else {
+                    "Auto refresh is off. Use the refresh button to update."
+                },
                 Font::regular(12),
                 layout.colors().muted_text,
                 DT_LEFT | DT_WORDBREAK,
@@ -1792,6 +1820,53 @@ fn draw_chip(dc: HDC, layout: Layout, rect: RECT, provider: Provider, on: bool, 
         },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
+}
+
+/// The sync glyph in the provider's color while auto refresh is on, and
+/// greyed with a slash through it while off.
+fn draw_auto_refresh_toggle(
+    dc: HDC,
+    layout: Layout,
+    rect: RECT,
+    provider: Provider,
+    on: bool,
+    hovered: bool,
+) {
+    let colors = layout.colors();
+    let color = match (on, hovered) {
+        (_, true) => colors.text,
+        (true, false) => provider_accent(provider, layout),
+        (false, false) => colors.off_text,
+    };
+    draw_text(
+        dc,
+        layout,
+        rect,
+        AUTO_REFRESH_ICON,
+        Font::icon(12),
+        color,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    if !on {
+        let center_x = (rect.left + rect.right) / 2;
+        let center_y = (rect.top + rect.bottom) / 2;
+        let half = layout.px(7);
+        draw_polyline(
+            dc,
+            &[
+                POINT {
+                    x: center_x - half,
+                    y: center_y + half,
+                },
+                POINT {
+                    x: center_x + half,
+                    y: center_y - half,
+                },
+            ],
+            color,
+            layout.px(2),
+        );
+    }
 }
 
 /// The provider's own color, used for hover highlights on its elements.
