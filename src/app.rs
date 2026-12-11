@@ -41,6 +41,8 @@ pub struct SharedState {
     dashboard_hwnd: AtomicIsize,
     pub refreshing: AtomicBool,
     visible_providers: AtomicU8,
+    /// Providers read on a schedule, one bit each; config.json persists it.
+    auto_refresh: AtomicU8,
     pub icon_handles: Mutex<[Option<isize>; Provider::COUNT]>,
     /// The latest refresh as `count << 8 | scope`, written in one store so the
     /// UI never pairs a count with another refresh's scope. The count tells a
@@ -66,6 +68,12 @@ impl SharedState {
             dashboard_hwnd: AtomicIsize::new(0),
             refreshing: AtomicBool::new(false),
             visible_providers: AtomicU8::new(visibility::load()),
+            auto_refresh: AtomicU8::new(
+                Provider::ALL
+                    .iter()
+                    .filter(|provider| settings.auto_refresh[provider.index()])
+                    .fold(0, |mask, provider| mask | 1 << provider.index()),
+            ),
             icon_handles: Mutex::new([None; Provider::COUNT]),
             refresh_pulse: AtomicU64::new(0),
             error_serials: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -132,7 +140,9 @@ impl SharedState {
 
     /// Called when the dashboard opens; the worker skips it unless Antigravity is due.
     pub fn request_antigravity_on_open(&self) {
-        if self.is_provider_visible(Provider::Antigravity) {
+        if self.is_provider_visible(Provider::Antigravity)
+            && self.is_auto_refresh(Provider::Antigravity)
+        {
             let _ = self
                 .refresh_tx
                 .send(RefreshCommand::RefreshShown(Provider::Antigravity));
@@ -163,6 +173,33 @@ impl SharedState {
             let _ = self.refresh_tx.send(RefreshCommand::RefreshShown(provider));
         }
         true
+    }
+
+    pub fn is_auto_refresh(&self, provider: Provider) -> bool {
+        self.auto_refresh.load(Ordering::Relaxed) & (1 << provider.index()) != 0
+    }
+
+    /// Flips whether `provider` is read on a schedule and saves it. Turning it
+    /// on refreshes the card as if it were just shown.
+    pub fn toggle_auto_refresh(&self, provider: Provider) -> Result<(), String> {
+        let on = !self.is_auto_refresh(provider);
+        let mut settings = Settings::load()?;
+        settings.auto_refresh[provider.index()] = on;
+        settings.save()?;
+        self.auto_refresh
+            .fetch_xor(1 << provider.index(), Ordering::Relaxed);
+        diagnostics::event(
+            "INFO",
+            &format!(
+                "{} auto refresh {}",
+                provider.name(),
+                if on { "on" } else { "off" }
+            ),
+        );
+        if on {
+            let _ = self.refresh_tx.send(RefreshCommand::RefreshShown(provider));
+        }
+        Ok(())
     }
 
     /// `scheduled` is the next full refresh when one is already planned;
@@ -356,6 +393,9 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
             // None for the refresh button, which also retries after a failure.
             let mut antigravity_gap = Some(ANTIGRAVITY_INTERVAL);
             let mut antigravity_read: Option<(Instant, bool)> = None;
+            // The refresh button, a tray right-click and a source change also
+            // read providers whose auto refresh is off.
+            let mut manual = false;
             let mut refresh_count: u64 = 0;
             let mut next_scheduled = Instant::now();
             loop {
@@ -380,6 +420,9 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 );
                 if skip_antigravity {
                     scope &= !(1 << Provider::Antigravity.index());
+                }
+                if !manual {
+                    scope &= state.auto_refresh.load(Ordering::Relaxed);
                 }
                 state
                     .refresh_pulse
@@ -414,7 +457,11 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                         state.refresh_service_status(provider);
                     }
                     // The card may have been hidden while its status loaded.
-                    if !state.is_provider_visible(provider) {
+                    // Status pages are public, so they refresh even when
+                    // auto refresh is off.
+                    if !state.is_provider_visible(provider)
+                        || !manual && !state.is_auto_refresh(provider)
+                    {
                         continue;
                     }
                     let started = Instant::now();
@@ -436,19 +483,23 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                 state.notify_ui();
                 diagnostics::event("INFO", &format!("{kind} refresh finished"));
 
-                (command, antigravity_gap) = loop {
+                (command, antigravity_gap, manual) = loop {
                     let next = match receiver
                         .recv_timeout(next_scheduled.saturating_duration_since(Instant::now()))
                     {
-                        Ok(RefreshCommand::RefreshAll) => (RefreshCommand::RefreshAll, None),
+                        Ok(RefreshCommand::RefreshAll) => (RefreshCommand::RefreshAll, None, true),
                         Ok(RefreshCommand::RefreshUsage) => {
-                            (RefreshCommand::RefreshUsage, Some(Duration::ZERO))
+                            (RefreshCommand::RefreshUsage, Some(Duration::ZERO), true)
                         }
-                        Ok(command) => (command, Some(ANTIGRAVITY_OPEN_GAP)),
-                        Err(mpsc::RecvTimeoutError::Timeout) => {
-                            (RefreshCommand::RefreshAll, Some(ANTIGRAVITY_INTERVAL))
+                        Ok(command) => (command, Some(ANTIGRAVITY_OPEN_GAP), false),
+                        Err(mpsc::RecvTimeoutError::Timeout) => (
+                            RefreshCommand::RefreshAll,
+                            Some(ANTIGRAVITY_INTERVAL),
+                            false,
+                        ),
+                        Err(mpsc::RecvTimeoutError::Disconnected) => {
+                            (RefreshCommand::Quit, None, false)
                         }
-                        Err(mpsc::RecvTimeoutError::Disconnected) => (RefreshCommand::Quit, None),
                     };
                     if let RefreshCommand::RefreshShown(provider) = next.0 {
                         if provider == Provider::Antigravity
@@ -464,7 +515,7 @@ pub fn start_refresh_worker(state: Arc<SharedState>, receiver: mpsc::Receiver<Re
                             } else {
                                 ANTIGRAVITY_INTERVAL
                             };
-                            break (RefreshCommand::RefreshAll, Some(gap));
+                            break (RefreshCommand::RefreshAll, Some(gap), false);
                         }
                     }
                     break next;
