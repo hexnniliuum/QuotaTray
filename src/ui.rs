@@ -84,8 +84,10 @@ const REFRESH_ICON: &str = "\u{E72C}";
 const AUTO_REFRESH_ICON: &str = "\u{E895}";
 /// Segoe MDL2 Assets "More" glyph, which slides a card's options in and out.
 const OPTIONS_ICON: &str = "\u{E712}";
-/// Right edge of a card's options, just left of the button that opens them.
-const OPTIONS_RIGHT: i32 = CARD_RIGHT - 24;
+/// Right edge of a card's options, where the button that opens them starts.
+const OPTIONS_RIGHT: i32 = CARD_RIGHT - 22;
+/// Right edge of that button and of the pill around it.
+const OPTIONS_PILL_RIGHT: i32 = CARD_RIGHT + 4;
 const TRAY_WINDOW_OPTION_WIDTH: i32 = 38;
 const AUTO_REFRESH_OPTION_WIDTH: i32 = 28;
 const MENU_SOURCE_BASE: usize = 1;
@@ -1388,7 +1390,7 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(228, OPTIONS_RIGHT),
+            header_rect(228, OPTIONS_RIGHT - 2),
             &snapshot.freshness_label(now),
             Font::regular(11),
             blend(
@@ -1399,6 +1401,7 @@ fn paint_provider(
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
+    let options_rect = header_rect(OPTIONS_RIGHT, OPTIONS_PILL_RIGHT);
     if options.shown > 0.0 {
         let tray_rect = header_rect(
             OPTIONS_RIGHT - TRAY_WINDOW_OPTION_WIDTH - AUTO_REFRESH_OPTION_WIDTH,
@@ -1408,6 +1411,7 @@ fn paint_provider(
             dc,
             layout,
             tray_rect,
+            options_rect.right,
             provider,
             auto_refresh,
             tray_window,
@@ -1416,7 +1420,6 @@ fn paint_provider(
             targets,
         );
     }
-    let options_rect = header_rect(CARD_RIGHT - 18, CARD_RIGHT);
     targets.push((Target::Options(provider), options_rect));
     let colors = layout.colors();
     draw_text(
@@ -1874,13 +1877,15 @@ fn draw_chip(dc: HDC, layout: Layout, rect: RECT, provider: Provider, on: bool, 
     );
 }
 
-/// Paints a card's options on a pill that slides out of the options button,
-/// and adds them to `targets` once it is fully out.
+/// Paints a card's options sliding out of the options button, on a pill that
+/// reaches to `pill_right` behind it, and adds them to `targets` once they are
+/// fully out.
 #[allow(clippy::too_many_arguments)]
 fn paint_options(
     dc: HDC,
     layout: Layout,
     tray: RECT,
+    pill_right: i32,
     provider: Provider,
     auto_refresh: bool,
     tray_window: TrayWindow,
@@ -1894,25 +1899,14 @@ fn paint_options(
     let hidden = (f64::from(tray.right - tray.left) * (1.0 - options.shown)).round() as i32;
     let pill = RECT {
         left: tray.left + hidden,
+        right: pill_right,
         ..tray
     };
-    // Both fade in from the card while the pill slides out.
+    // Fades in from the card while the options slide out.
     let fill = blend(colors.card, colors.pill, options.shown);
-    let border = blend(colors.card, colors.button_border, options.shown);
     fill_round_rect(dc, pill, radius, fill);
     let saved = unsafe { SaveDC(dc) };
-    unsafe {
-        let shape = CreateRoundRectRgn(
-            pill.left,
-            pill.top,
-            pill.right + 1,
-            pill.bottom + 1,
-            radius,
-            radius,
-        );
-        SelectClipRgn(dc, Some(shape));
-        let _ = DeleteObject(shape.into());
-    }
+    unsafe { IntersectClipRect(dc, pill.left, tray.top, tray.right, tray.bottom) };
 
     let split = tray.left + layout.px(TRAY_WINDOW_OPTION_WIDTH);
     for (target, left, right) in [
@@ -1965,7 +1959,6 @@ fn paint_options(
     unsafe {
         let _ = RestoreDC(dc, saved);
     }
-    stroke_round_rect(dc, pill, radius, border);
 }
 
 /// The sync glyph, with a slash through it while auto refresh is off.
