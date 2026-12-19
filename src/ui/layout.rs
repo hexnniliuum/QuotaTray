@@ -29,6 +29,16 @@ impl CardRow<'_> {
             Self::Error(_) | Self::RateLimited => ERROR_ROW_HEIGHT,
         }
     }
+
+    /// Unpainted space at the bottom of the row.
+    pub fn blank_below(&self) -> i32 {
+        match self {
+            Self::Window(_) => 10,
+            Self::Models(_) | Self::Resets => 4,
+            Self::ExtraUsage(_) => 3,
+            _ => 0,
+        }
+    }
 }
 
 pub(super) struct PositionedRow<'a> {

@@ -277,14 +277,11 @@ impl ProviderSnapshot {
     pub fn retry_label(&self, now_unix: i64) -> Option<String> {
         let remaining = self.retry_at_unix?.saturating_sub(now_unix);
         let retry = if remaining > 0 {
-            format!("retrying in {}m", (remaining + 59) / 60)
+            format!("Retrying in {}m", (remaining + 59) / 60)
         } else {
-            "retrying now".to_string()
+            "Retrying now".to_string()
         };
-        Some(format!(
-            "Rate-limited by {} · {retry}",
-            self.provider.name()
-        ))
+        Some(format!("Rate-limited by {}. {retry}", self.provider.name()))
     }
 }
 
@@ -471,11 +468,11 @@ mod tests {
         snapshot.retry_at_unix = Some(1_300);
         assert_eq!(
             snapshot.retry_label(1_001).as_deref(),
-            Some("Rate-limited by Claude · retrying in 5m")
+            Some("Rate-limited by Claude. Retrying in 5m")
         );
         assert_eq!(
             snapshot.retry_label(1_300).as_deref(),
-            Some("Rate-limited by Claude · retrying now")
+            Some("Rate-limited by Claude. Retrying now")
         );
     }
 

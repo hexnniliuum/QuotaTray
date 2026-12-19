@@ -1381,8 +1381,13 @@ fn paint_provider(
         view.hover == Some(Target::AutoRefresh(provider)),
     );
 
+    // Blank space the row above leaves at its bottom; the header leaves 8.
+    let mut gap_above = 8;
     for row in card.rows {
         let row_top = top + row.top;
+        // Errors and retry notes end the card, centered in the space left there.
+        let note_rect = layout.rect(CARD_LEFT, row_top - gap_above, CARD_RIGHT, card_bottom);
+        gap_above = row.content.blank_below();
         match row.content {
             CardRow::History => draw_text(
                 dc,
@@ -1470,20 +1475,20 @@ fn paint_provider(
             CardRow::Error(error) => draw_text(
                 dc,
                 layout,
-                layout.rect(CARD_LEFT, row_top, CARD_RIGHT, row_top + ERROR_ROW_HEIGHT),
+                note_rect,
                 error,
                 Font::regular(11),
                 layout.colors().muted_text,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             ),
             CardRow::RateLimited => draw_text(
                 dc,
                 layout,
-                layout.rect(CARD_LEFT, row_top, CARD_RIGHT, row_top + ERROR_ROW_HEIGHT),
+                note_rect,
                 &snapshot.retry_label(now).unwrap_or_default(),
                 Font::regular(11),
                 layout.colors().muted_text,
-                DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             ),
         }
     }
