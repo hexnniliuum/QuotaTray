@@ -37,7 +37,7 @@ use crate::settings::{self, Settings, Source};
 use crate::tray_promotion;
 use crate::{diagnostics, startup, update};
 
-use animation::{DashboardAnimation, PULSE_TIMER, PulseClock};
+use animation::{DashboardAnimation, FRAME_TIMER, OptionsFrame, PulseClock};
 use drawing::{
     Font, Layout, bgra, colorref, draw_hover_frame, draw_polyline, draw_text, fill_ellipse,
     fill_rect, fill_round_rect, measure_text, stroke_round_rect,
@@ -82,6 +82,12 @@ const LINK_PAD_X: i32 = 8;
 const REFRESH_ICON: &str = "\u{E72C}";
 /// Segoe MDL2 Assets "Sync" glyph, the per-card auto refresh toggle.
 const AUTO_REFRESH_ICON: &str = "\u{E895}";
+/// Segoe MDL2 Assets "More" glyph, which slides a card's options in and out.
+const OPTIONS_ICON: &str = "\u{E712}";
+/// Right edge of a card's options, just left of the button that opens them.
+const OPTIONS_RIGHT: i32 = CARD_RIGHT - 24;
+const TRAY_WINDOW_OPTION_WIDTH: i32 = 38;
+const AUTO_REFRESH_OPTION_WIDTH: i32 = 28;
 const MENU_SOURCE_BASE: usize = 1;
 const MENU_ADVANCED_SETTINGS: usize = MENU_SOURCE_BASE + Provider::COUNT * Source::ALL.len();
 const MENU_APPEARANCE_ERROR: usize = MENU_ADVANCED_SETTINGS + 1;
@@ -171,6 +177,8 @@ enum Target {
     Settings,
     Exit,
     Chip(Provider),
+    /// Slides a card's options in or out.
+    Options(Provider),
     /// Turns a provider's scheduled refreshes on or off.
     AutoRefresh(Provider),
     /// Cycles the usage window a provider's tray circle shows.
@@ -362,6 +370,9 @@ unsafe extern "system" fn dashboard_proc(
                             };
                         }
                     }
+                    Some(Target::Options(provider)) => {
+                        window.animation.borrow_mut().toggle_options(hwnd, provider)
+                    }
                     Some(Target::AutoRefresh(provider)) => {
                         if let Err(error) = state.toggle_auto_refresh(provider) {
                             diagnostics::event("ERROR", &error);
@@ -446,7 +457,7 @@ unsafe extern "system" fn dashboard_proc(
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_TIMER => {
-            if wparam.0 == PULSE_TIMER {
+            if wparam.0 == FRAME_TIMER {
                 unsafe {
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 };
@@ -469,7 +480,7 @@ unsafe extern "system" fn dashboard_proc(
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 };
                 if let Some(window) = window_state(hwnd) {
-                    window.animation.borrow_mut().stop(hwnd);
+                    window.animation.borrow_mut().reset(hwnd);
                     set_hover(hwnd, window, None);
                 }
             }
@@ -1039,7 +1050,7 @@ unsafe fn toggle_dashboard(owner: HWND, state: &SharedState) {
         unsafe {
             let _ = ShowWindow(dashboard, SW_HIDE);
             if let Some(window) = window_state(dashboard) {
-                window.animation.borrow_mut().stop(dashboard);
+                window.animation.borrow_mut().reset(dashboard);
             }
         };
         return;
@@ -1148,7 +1159,7 @@ unsafe fn paint_dashboard(hwnd: HWND, state: &SharedState) {
     }
 }
 
-/// Paints the whole dashboard; returns whether a refresh trace is still running.
+/// Paints the whole dashboard; returns whether anything on it is still moving.
 fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> bool {
     let layout = layout_for_window(hwnd);
     let metrics = DashboardMetrics::from_state(state);
@@ -1233,6 +1244,7 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
         next_bar: 0,
         animating: false,
     };
+    let mut options_moving = false;
     for provider in Provider::ALL {
         if !state.is_provider_visible(provider) {
             continue;
@@ -1242,12 +1254,17 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             .iter_mut()
             .find(|cursor| cursor.clock.is_some_and(|clock| clock.scope & bit != 0))
             .unwrap_or(&mut idle);
+        let options = window_state(hwnd)
+            .map(|window| window.animation.borrow().options_frame(provider))
+            .unwrap_or_default();
+        options_moving |= options.moving;
         paint_provider(
             dc,
             state.snapshot(provider),
             state.service_status(provider),
             state.is_auto_refresh(provider),
             state.tray_window_choice(provider),
+            options,
             metrics.provider_top(provider),
             layout,
             view,
@@ -1307,7 +1324,7 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             }
         }
     }
-    cursors.iter().any(|cursor| cursor.animating)
+    options_moving || cursors.iter().any(|cursor| cursor.animating)
 }
 
 /// Paints one provider card and adds its clickable areas to `targets`.
@@ -1318,6 +1335,7 @@ fn paint_provider(
     service_status: ServiceStatus,
     auto_refresh: bool,
     tray_window: TrayWindow,
+    options: OptionsFrame,
     top: i32,
     layout: Layout,
     view: View,
@@ -1363,48 +1381,60 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(dot_left + 11, 210),
+            header_rect(dot_left + 11, 228),
             service_status.label(),
             Font::regular(11),
             layout.colors().muted_text,
             DT_LEFT | DT_VCENTER | DT_SINGLELINE,
         );
     }
-    if !snapshot.shows_history_row() {
+    if !snapshot.shows_history_row() && options.shown < 1.0 {
         draw_text(
             dc,
             layout,
-            header_rect(210, CARD_RIGHT - 50),
+            header_rect(228, OPTIONS_RIGHT),
             &snapshot.freshness_label(now),
             Font::regular(11),
-            layout.colors().dim_text,
+            blend(
+                layout.colors().dim_text,
+                layout.colors().card,
+                options.shown,
+            ),
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
-    let tray_rect = header_rect(CARD_RIGHT - 48, CARD_RIGHT - 20);
-    targets.push((Target::TrayWindow(provider), tray_rect));
+    if options.shown > 0.0 {
+        let tray_rect = header_rect(
+            OPTIONS_RIGHT - TRAY_WINDOW_OPTION_WIDTH - AUTO_REFRESH_OPTION_WIDTH,
+            OPTIONS_RIGHT,
+        );
+        paint_options(
+            dc,
+            layout,
+            tray_rect,
+            provider,
+            auto_refresh,
+            tray_window,
+            options,
+            view.hover,
+            targets,
+        );
+    }
+    let options_rect = header_rect(CARD_RIGHT - 18, CARD_RIGHT);
+    targets.push((Target::Options(provider), options_rect));
+    let colors = layout.colors();
     draw_text(
         dc,
         layout,
-        tray_rect,
-        tray_window.label(),
-        Font::bold(11),
-        if view.hover == Some(Target::TrayWindow(provider)) {
-            layout.colors().text
+        options_rect,
+        OPTIONS_ICON,
+        Font::icon(16),
+        if view.hover == Some(Target::Options(provider)) {
+            colors.text
         } else {
-            provider_accent(provider, layout)
+            blend(colors.soft_text, colors.off_text, options.shown)
         },
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-    );
-    let toggle_rect = header_rect(CARD_RIGHT - 18, CARD_RIGHT);
-    targets.push((Target::AutoRefresh(provider), toggle_rect));
-    draw_auto_refresh_toggle(
-        dc,
-        layout,
-        toggle_rect,
-        provider,
-        auto_refresh,
-        view.hover == Some(Target::AutoRefresh(provider)),
     );
 
     for row in card.rows {
@@ -1848,22 +1878,99 @@ fn draw_chip(dc: HDC, layout: Layout, rect: RECT, provider: Provider, on: bool, 
     );
 }
 
-/// The sync glyph in the provider's color while auto refresh is on, and
-/// greyed with a slash through it while off.
-fn draw_auto_refresh_toggle(
+/// Paints a card's options on a pill that slides out of the options button,
+/// and adds them to `targets` while they are open.
+#[allow(clippy::too_many_arguments)]
+fn paint_options(
     dc: HDC,
     layout: Layout,
-    rect: RECT,
+    tray: RECT,
     provider: Provider,
-    on: bool,
-    hovered: bool,
+    auto_refresh: bool,
+    tray_window: TrayWindow,
+    options: OptionsFrame,
+    hover: Option<Target>,
+    targets: &mut Vec<(Target, RECT)>,
 ) {
     let colors = layout.colors();
-    let color = match (on, hovered) {
-        (_, true) => colors.text,
-        (true, false) => provider_accent(provider, layout),
-        (false, false) => colors.off_text,
+    let accent = provider_accent(provider, layout);
+    let radius = tray.bottom - tray.top;
+    let hidden = (f64::from(tray.right - tray.left) * (1.0 - options.shown)).round() as i32;
+    let pill = RECT {
+        left: tray.left + hidden,
+        ..tray
     };
+    // Both fade in from the card while the pill slides out.
+    let fill = blend(colors.card, blend(colors.card, accent, 0.14), options.shown);
+    let border = blend(colors.card, accent, 0.45 * options.shown);
+    fill_round_rect(dc, pill, radius, fill);
+    let saved = unsafe { SaveDC(dc) };
+    unsafe {
+        let shape = CreateRoundRectRgn(
+            pill.left,
+            pill.top,
+            pill.right + 1,
+            pill.bottom + 1,
+            radius,
+            radius,
+        );
+        SelectClipRgn(dc, Some(shape));
+        let _ = DeleteObject(shape.into());
+    }
+
+    let split = tray.left + layout.px(TRAY_WINDOW_OPTION_WIDTH);
+    for (target, left, right) in [
+        (Target::TrayWindow(provider), tray.left, split),
+        (Target::AutoRefresh(provider), split, tray.right),
+    ] {
+        let rect = RECT {
+            left: left + hidden,
+            right: right + hidden,
+            ..tray
+        };
+        let hovered = options.open && hover == Some(target);
+        if hovered {
+            fill_round_rect(dc, rect, radius, blend(colors.card, accent, 0.4));
+        }
+        let color = if hovered {
+            colors.text
+        } else if target == Target::AutoRefresh(provider) && !auto_refresh {
+            blend(fill, colors.off_text, options.shown)
+        } else {
+            blend(fill, accent, options.shown)
+        };
+        if target == Target::AutoRefresh(provider) {
+            draw_auto_refresh_icon(dc, layout, rect, auto_refresh, color);
+        } else {
+            draw_text(
+                dc,
+                layout,
+                rect,
+                tray_window.label(),
+                Font::bold(11),
+                color,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+        if options.open {
+            targets.push((
+                target,
+                RECT {
+                    left,
+                    right,
+                    ..tray
+                },
+            ));
+        }
+    }
+    unsafe {
+        let _ = RestoreDC(dc, saved);
+    }
+    stroke_round_rect(dc, pill, radius, border);
+}
+
+/// The sync glyph, with a slash through it while auto refresh is off.
+fn draw_auto_refresh_icon(dc: HDC, layout: Layout, rect: RECT, on: bool, color: Rgb) {
     draw_text(
         dc,
         layout,

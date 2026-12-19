@@ -213,12 +213,12 @@ impl TrayWindow {
         }
     }
 
-    /// The dashboard button's text.
+    /// The text of its card option.
     pub fn label(self) -> &'static str {
         match self {
             Self::Session => "5h",
             Self::Weekly => "7d",
-            Self::Auto => "auto",
+            Self::Auto => "Auto",
         }
     }
 
