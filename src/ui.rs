@@ -1429,7 +1429,7 @@ fn paint_provider(
         options_rect,
         OPTIONS_ICON,
         Font::icon(16),
-        if view.hover == Some(Target::Options(provider)) {
+        if view.hover == Some(Target::Options(provider)) && !options.open {
             colors.text
         } else {
             blend(colors.soft_text, colors.off_text, options.shown)
@@ -1879,7 +1879,7 @@ fn draw_chip(dc: HDC, layout: Layout, rect: RECT, provider: Provider, on: bool, 
 }
 
 /// Paints a card's options on a pill that slides out of the options button,
-/// and adds them to `targets` while they are open.
+/// and adds them to `targets` once it is fully out.
 #[allow(clippy::too_many_arguments)]
 fn paint_options(
     dc: HDC,
@@ -1955,7 +1955,7 @@ fn paint_options(
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
-        if options.open {
+        if options.open && !options.moving {
             targets.push((
                 target,
                 RECT {
