@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::model::Provider;
+use crate::model::{Provider, TrayWindow};
 use crate::palette::TrayTheme;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -87,6 +87,8 @@ pub struct Settings {
     /// Whether each provider's usage is read on a schedule. Kept out of
     /// `ProviderSettings`, whose changes reset the card and abort reads.
     pub auto_refresh: [bool; Provider::COUNT],
+    /// The usage window each tray circle shows.
+    pub tray_windows: [TrayWindow; Provider::COUNT],
     pub appearance: Result<Appearance, String>,
 }
 
@@ -95,6 +97,7 @@ impl Default for Settings {
         Self {
             providers: std::array::from_fn(|_| ProviderSettings::default()),
             auto_refresh: [true; Provider::COUNT],
+            tray_windows: [TrayWindow::default(); Provider::COUNT],
             appearance: Ok(Appearance::default()),
         }
     }
@@ -138,6 +141,7 @@ impl Settings {
                     "windows_config_dir",
                     "wsl_config_dir",
                     "auto_refresh",
+                    "tray_window",
                     // Per-provider colors were removed; older configs still carry them.
                     "colors",
                 ]
@@ -192,6 +196,12 @@ impl Settings {
                 Some(Value::Bool(value)) => *value,
                 _ => return Err(invalid()),
             };
+            settings.tray_windows[provider.index()] = match optional("tray_window")?.as_deref() {
+                None | Some("session") => TrayWindow::Session,
+                Some("weekly") => TrayWindow::Weekly,
+                Some("auto") => TrayWindow::Auto,
+                _ => return Err(invalid()),
+            };
         }
         settings.appearance = Appearance::parse(&root);
         Ok(settings)
@@ -219,6 +229,7 @@ impl Settings {
                 "windows_config_dir": config.windows_config_dir,
                 "wsl_config_dir": config.wsl_config_dir,
                 "auto_refresh": self.auto_refresh[provider.index()],
+                "tray_window": self.tray_windows[provider.index()].key(),
             });
             if provider == Provider::Antigravity
                 && let Some(fields) = root[provider.key()].as_object_mut()
@@ -324,6 +335,19 @@ mod tests {
         let loaded = Settings::parse(&settings.to_json().unwrap().to_string()).unwrap();
         assert_eq!(loaded.auto_refresh, [true, true, false]);
         assert!(Settings::parse(r#"{"codex":{"auto_refresh":"no"}}"#).is_err());
+    }
+
+    #[test]
+    fn tray_window_defaults_to_session_and_survives_saving() {
+        let mut settings = Settings::parse(r#"{"codex":{"source":"wsl"}}"#).unwrap();
+        assert_eq!(
+            settings.tray_windows,
+            [TrayWindow::Session; Provider::COUNT]
+        );
+        settings.tray_windows = [TrayWindow::Session, TrayWindow::Weekly, TrayWindow::Auto];
+        let loaded = Settings::parse(&settings.to_json().unwrap().to_string()).unwrap();
+        assert_eq!(loaded.tray_windows, settings.tray_windows);
+        assert!(Settings::parse(r#"{"codex":{"tray_window":"monthly"}}"#).is_err());
     }
 
     #[test]

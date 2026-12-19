@@ -194,6 +194,43 @@ pub enum ResetOutcome {
     NoCredit,
 }
 
+/// Which usage window a provider's tray circle shows.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum TrayWindow {
+    #[default]
+    Session,
+    Weekly,
+    /// Whichever of the two is more used.
+    Auto,
+}
+
+impl TrayWindow {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Session => "session",
+            Self::Weekly => "weekly",
+            Self::Auto => "auto",
+        }
+    }
+
+    /// The text of its card option.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Session => "5h",
+            Self::Weekly => "7d",
+            Self::Auto => "Auto",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Session => Self::Weekly,
+            Self::Weekly => Self::Auto,
+            Self::Auto => Self::Session,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderSnapshot {
     pub provider: Provider,
@@ -231,15 +268,31 @@ impl ProviderSnapshot {
         }
     }
 
-    pub fn displayed_window(&self, now_unix: i64) -> Option<&UsageWindow> {
-        self.session
-            .as_ref()
-            .filter(|window| window.is_applicable(now_unix))
-            .or_else(|| {
-                self.weekly
-                    .as_ref()
-                    .filter(|window| window.is_applicable(now_unix))
-            })
+    /// `choice` as it applies now: the session is no option while the provider
+    /// reports only a weekly limit, as some plans have no session limit.
+    pub fn available_choice(&self, choice: TrayWindow) -> TrayWindow {
+        if choice == TrayWindow::Session && self.session.is_none() && self.weekly.is_some() {
+            TrayWindow::Weekly
+        } else {
+            choice
+        }
+    }
+
+    /// The window the tray circle shows. The other one stands in while the
+    /// chosen one is missing or expired.
+    pub fn displayed_window(&self, choice: TrayWindow, now_unix: i64) -> Option<&UsageWindow> {
+        let applicable = |window: &&UsageWindow| window.is_applicable(now_unix);
+        let session = self.session.as_ref().filter(applicable);
+        let weekly = self.weekly.as_ref().filter(applicable);
+        match (choice, session, weekly) {
+            (TrayWindow::Weekly, _, Some(weekly)) => Some(weekly),
+            (TrayWindow::Auto, Some(session), Some(weekly))
+                if weekly.used_percent > session.used_percent =>
+            {
+                Some(weekly)
+            }
+            _ => session.or(weekly),
+        }
     }
 
     pub fn record_error(&mut self, message: String) {
@@ -404,21 +457,62 @@ mod tests {
     }
 
     #[test]
-    fn session_is_preferred_even_when_weekly_is_higher() {
+    fn the_tray_shows_the_chosen_window_and_auto_the_more_used_one() {
         let mut snapshot = ProviderSnapshot::empty(Provider::Claude);
         snapshot.session = Some(UsageWindow::new("Session", 12.0, Some(2_000)));
         snapshot.weekly = Some(UsageWindow::new("Weekly", 92.0, Some(9_000)));
 
-        assert_eq!(snapshot.displayed_window(1_000).unwrap().used_percent, 12.0);
+        let label = |snapshot: &ProviderSnapshot, choice| {
+            let window = snapshot.displayed_window(choice, 1_000);
+            window.unwrap().label.clone()
+        };
+        assert_eq!(label(&snapshot, TrayWindow::Session), "Session");
+        assert_eq!(label(&snapshot, TrayWindow::Weekly), "Weekly");
+        assert_eq!(label(&snapshot, TrayWindow::Auto), "Weekly");
+        snapshot.session = Some(UsageWindow::new("Session", 95.0, Some(2_000)));
+        assert_eq!(label(&snapshot, TrayWindow::Weekly), "Weekly");
+        assert_eq!(label(&snapshot, TrayWindow::Auto), "Session");
     }
 
     #[test]
-    fn weekly_is_used_when_session_is_expired() {
+    fn the_other_window_is_used_when_the_chosen_one_is_expired_or_missing() {
         let mut snapshot = ProviderSnapshot::empty(Provider::Codex);
         snapshot.session = Some(UsageWindow::new("Session", 80.0, Some(999)));
         snapshot.weekly = Some(UsageWindow::new("Weekly", 41.0, Some(9_000)));
 
-        assert_eq!(snapshot.displayed_window(1_000).unwrap().used_percent, 41.0);
+        let choices = [TrayWindow::Session, TrayWindow::Weekly, TrayWindow::Auto];
+        for choice in choices {
+            let window = snapshot.displayed_window(choice, 1_000);
+            assert_eq!(window.unwrap().used_percent, 41.0);
+        }
+        snapshot.weekly = None;
+        for choice in choices {
+            let window = snapshot.displayed_window(choice, 998);
+            assert_eq!(window.unwrap().used_percent, 80.0);
+        }
+    }
+
+    #[test]
+    fn the_session_choice_comes_and_goes_with_the_session_limit() {
+        let mut snapshot = ProviderSnapshot::empty(Provider::Claude);
+        let cycle = |snapshot: &ProviderSnapshot| {
+            let mut choice = snapshot.available_choice(TrayWindow::Session);
+            [(); 3].map(|_| {
+                let shown = choice;
+                choice = snapshot.available_choice(choice.next());
+                shown
+            })
+        };
+        let all = [TrayWindow::Session, TrayWindow::Weekly, TrayWindow::Auto];
+        // Nothing read yet.
+        assert_eq!(cycle(&snapshot), all);
+        snapshot.weekly = Some(UsageWindow::new("Weekly", 74.0, None));
+        assert_eq!(
+            cycle(&snapshot),
+            [TrayWindow::Weekly, TrayWindow::Auto, TrayWindow::Weekly]
+        );
+        snapshot.session = Some(UsageWindow::new("Session", 10.0, None));
+        assert_eq!(cycle(&snapshot), all);
     }
 
     #[test]
