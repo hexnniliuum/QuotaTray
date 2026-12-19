@@ -268,6 +268,16 @@ impl ProviderSnapshot {
         }
     }
 
+    /// `choice` as it applies now: the session is no option while the provider
+    /// reports only a weekly limit, as some plans have no session limit.
+    pub fn available_choice(&self, choice: TrayWindow) -> TrayWindow {
+        if choice == TrayWindow::Session && self.session.is_none() && self.weekly.is_some() {
+            TrayWindow::Weekly
+        } else {
+            choice
+        }
+    }
+
     /// The window the tray circle shows. The other one stands in while the
     /// chosen one is missing or expired.
     pub fn displayed_window(&self, choice: TrayWindow, now_unix: i64) -> Option<&UsageWindow> {
@@ -480,6 +490,29 @@ mod tests {
             let window = snapshot.displayed_window(choice, 998);
             assert_eq!(window.unwrap().used_percent, 80.0);
         }
+    }
+
+    #[test]
+    fn the_session_choice_comes_and_goes_with_the_session_limit() {
+        let mut snapshot = ProviderSnapshot::empty(Provider::Claude);
+        let cycle = |snapshot: &ProviderSnapshot| {
+            let mut choice = snapshot.available_choice(TrayWindow::Session);
+            [(); 3].map(|_| {
+                let shown = choice;
+                choice = snapshot.available_choice(choice.next());
+                shown
+            })
+        };
+        let all = [TrayWindow::Session, TrayWindow::Weekly, TrayWindow::Auto];
+        // Nothing read yet.
+        assert_eq!(cycle(&snapshot), all);
+        snapshot.weekly = Some(UsageWindow::new("Weekly", 74.0, None));
+        assert_eq!(
+            cycle(&snapshot),
+            [TrayWindow::Weekly, TrayWindow::Auto, TrayWindow::Weekly]
+        );
+        snapshot.session = Some(UsageWindow::new("Session", 10.0, None));
+        assert_eq!(cycle(&snapshot), all);
     }
 
     #[test]

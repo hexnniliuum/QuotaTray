@@ -1414,7 +1414,7 @@ fn paint_provider(
             options_rect.right,
             provider,
             auto_refresh,
-            tray_window,
+            snapshot.available_choice(tray_window),
             options,
             view.hover,
             targets,

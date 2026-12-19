@@ -211,9 +211,11 @@ impl SharedState {
         self.tray_windows.lock().unwrap()[provider.index()]
     }
 
-    /// Moves `provider`'s tray circle to the next window choice and saves it.
+    /// Moves `provider`'s tray circle to the next available window and saves it.
     pub fn cycle_tray_window(&self, provider: Provider) -> Result<(), String> {
-        let next = self.tray_window_choice(provider).next();
+        let snapshot = self.snapshot(provider);
+        let current = snapshot.available_choice(self.tray_window_choice(provider));
+        let next = snapshot.available_choice(current.next());
         let mut settings = Settings::load()?;
         settings.tray_windows[provider.index()] = next;
         settings.save()?;
