@@ -1901,8 +1901,8 @@ fn paint_options(
         ..tray
     };
     // Both fade in from the card while the pill slides out.
-    let fill = blend(colors.card, blend(colors.card, accent, 0.14), options.shown);
-    let border = blend(colors.card, accent, 0.45 * options.shown);
+    let fill = blend(colors.card, colors.pill, options.shown);
+    let border = blend(colors.card, colors.button_border, options.shown);
     fill_round_rect(dc, pill, radius, fill);
     let saved = unsafe { SaveDC(dc) };
     unsafe {
@@ -1928,19 +1928,22 @@ fn paint_options(
             right: right + hidden,
             ..tray
         };
-        let hovered = options.open && hover == Some(target);
-        if hovered {
-            fill_round_rect(dc, rect, radius, blend(colors.card, accent, 0.4));
+        if options.open && hover == Some(target) {
+            fill_round_rect(dc, rect, radius, blend(fill, colors.text, 0.16));
         }
-        let color = if hovered {
-            colors.text
-        } else if target == Target::AutoRefresh(provider) && !auto_refresh {
-            blend(fill, colors.off_text, options.shown)
-        } else {
-            blend(fill, accent, options.shown)
-        };
         if target == Target::AutoRefresh(provider) {
-            draw_auto_refresh_icon(dc, layout, rect, auto_refresh, color);
+            let color = if auto_refresh {
+                accent
+            } else {
+                colors.off_text
+            };
+            draw_auto_refresh_icon(
+                dc,
+                layout,
+                rect,
+                auto_refresh,
+                blend(fill, color, options.shown),
+            );
         } else {
             draw_text(
                 dc,
@@ -1948,7 +1951,7 @@ fn paint_options(
                 rect,
                 tray_window.label(),
                 Font::bold(11),
-                color,
+                blend(fill, accent, options.shown),
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
