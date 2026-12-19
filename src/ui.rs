@@ -37,7 +37,7 @@ use crate::settings::{self, Settings, Source};
 use crate::tray_promotion;
 use crate::{diagnostics, startup, update};
 
-use animation::{DashboardAnimation, FRAME_TIMER, OptionsFrame, PulseClock};
+use animation::{DashboardAnimation, OptionsFrame, PulseClock};
 use drawing::{
     Font, Layout, bgra, colorref, draw_hover_frame, draw_polyline, draw_text, fill_ellipse,
     fill_rect, fill_round_rect, measure_text, stroke_round_rect,
@@ -457,11 +457,7 @@ unsafe extern "system" fn dashboard_proc(
             unsafe { DefWindowProcW(hwnd, message, wparam, lparam) }
         }
         WM_TIMER => {
-            if wparam.0 == FRAME_TIMER {
-                unsafe {
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                };
-            } else if wparam.0 == MENU_TIMER {
+            if wparam.0 == MENU_TIMER {
                 let stale = SHOWN_UPDATE_LABEL.with_borrow(|shown| {
                     shown
                         .as_ref()
@@ -480,7 +476,7 @@ unsafe extern "system" fn dashboard_proc(
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 };
                 if let Some(window) = window_state(hwnd) {
-                    window.animation.borrow_mut().reset(hwnd);
+                    window.animation.borrow_mut().reset();
                     set_hover(hwnd, window, None);
                 }
             }
@@ -1050,7 +1046,7 @@ unsafe fn toggle_dashboard(owner: HWND, state: &SharedState) {
         unsafe {
             let _ = ShowWindow(dashboard, SW_HIDE);
             if let Some(window) = window_state(dashboard) {
-                window.animation.borrow_mut().reset(dashboard);
+                window.animation.borrow_mut().reset();
             }
         };
         return;
@@ -1929,7 +1925,7 @@ fn paint_options(
             ..tray
         };
         if options.open && hover == Some(target) {
-            fill_round_rect(dc, rect, radius, blend(fill, colors.text, 0.16));
+            fill_round_rect(dc, rect, radius, blend(fill, colors.text, 0.08));
         }
         if target == Target::AutoRefresh(provider) {
             let color = if auto_refresh {

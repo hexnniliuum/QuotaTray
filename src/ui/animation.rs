@@ -1,14 +1,12 @@
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, KillTimer, SetTimer};
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 
 use crate::model::Provider;
 
-/// Repaints the dashboard while a refresh trace or a card's options move.
-pub(super) const FRAME_TIMER: usize = 1;
-const FRAME_MS: u32 = 16;
 /// How long a card's options take to slide open or closed.
 const OPTIONS_SLIDE: Duration = Duration::from_millis(180);
 
@@ -89,13 +87,13 @@ impl DashboardAnimation {
             unsafe { IsWindowVisible(hwnd).as_bool() },
             scope,
         ) {
-            start_frames(hwnd);
+            repaint(hwnd);
         }
     }
 
     pub fn toggle_options(&mut self, hwnd: HWND, provider: Provider) {
         self.options[provider.index()].toggle(Instant::now());
-        start_frames(hwnd);
+        repaint(hwnd);
     }
 
     pub fn options_frame(&self, provider: Provider) -> OptionsFrame {
@@ -136,25 +134,28 @@ impl DashboardAnimation {
             .collect()
     }
 
+    /// Called after each paint. While anything moves, the next frame follows
+    /// the monitor's refresh; SetTimer's ticks are too coarse to look smooth.
     pub fn finish_frame(&mut self, hwnd: HWND, animating: bool) {
-        if !animating {
-            self.pulses.clear();
+        if animating {
             unsafe {
-                let _ = KillTimer(Some(hwnd), FRAME_TIMER);
+                let _ = DwmFlush();
             }
+            repaint(hwnd);
+        } else {
+            self.pulses.clear();
         }
     }
 
     /// Ends all motion and closes every card's options, as the dashboard hides.
-    pub fn reset(&mut self, hwnd: HWND) {
+    pub fn reset(&mut self) {
         self.options = Default::default();
-        self.finish_frame(hwnd, false);
+        self.pulses.clear();
     }
 }
 
-fn start_frames(hwnd: HWND) {
+fn repaint(hwnd: HWND) {
     unsafe {
-        SetTimer(Some(hwnd), FRAME_TIMER, FRAME_MS, None);
         let _ = InvalidateRect(Some(hwnd), None, false);
     }
 }
