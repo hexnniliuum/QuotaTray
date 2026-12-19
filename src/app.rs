@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
-use crate::model::{Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, now_unix};
+use crate::model::{
+    Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, TrayWindow, now_unix,
+};
 use crate::palette::TrayTheme;
 use crate::settings::{Appearance, ProviderSettings, Settings};
 use crate::{diagnostics, providers, service_status, visibility};
@@ -43,6 +45,8 @@ pub struct SharedState {
     visible_providers: AtomicU8,
     /// Providers read on a schedule, one bit each; config.json persists it.
     auto_refresh: AtomicU8,
+    /// The usage window each tray circle shows; config.json persists it.
+    tray_windows: Mutex<[TrayWindow; Provider::COUNT]>,
     pub icon_handles: Mutex<[Option<isize>; Provider::COUNT]>,
     /// The latest refresh as `count << 8 | scope`, written in one store so the
     /// UI never pairs a count with another refresh's scope. The count tells a
@@ -74,6 +78,7 @@ impl SharedState {
                     .filter(|provider| settings.auto_refresh[provider.index()])
                     .fold(0, |mask, provider| mask | 1 << provider.index()),
             ),
+            tray_windows: Mutex::new(settings.tray_windows),
             icon_handles: Mutex::new([None; Provider::COUNT]),
             refresh_pulse: AtomicU64::new(0),
             error_serials: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -199,6 +204,25 @@ impl SharedState {
         if on {
             let _ = self.refresh_tx.send(RefreshCommand::RefreshShown(provider));
         }
+        Ok(())
+    }
+
+    pub fn tray_window_choice(&self, provider: Provider) -> TrayWindow {
+        self.tray_windows.lock().unwrap()[provider.index()]
+    }
+
+    /// Moves `provider`'s tray circle to the next window choice and saves it.
+    pub fn cycle_tray_window(&self, provider: Provider) -> Result<(), String> {
+        let next = self.tray_window_choice(provider).next();
+        let mut settings = Settings::load()?;
+        settings.tray_windows[provider.index()] = next;
+        settings.save()?;
+        self.tray_windows.lock().unwrap()[provider.index()] = next;
+        diagnostics::event(
+            "INFO",
+            &format!("{} tray circle set to {}", provider.name(), next.key()),
+        );
+        self.notify_ui();
         Ok(())
     }
 

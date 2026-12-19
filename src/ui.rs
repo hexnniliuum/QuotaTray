@@ -28,8 +28,8 @@ use windows::core::{PCWSTR, w};
 
 use crate::app::{SharedState, WM_USAGE_UPDATED};
 use crate::model::{
-    ExtraUsageBudget, Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, UsageWindow,
-    format_countdown, now_unix,
+    ExtraUsageBudget, Provider, ProviderSnapshot, ServiceStatus, ServiceStatusLevel, TrayWindow,
+    UsageWindow, format_countdown, now_unix,
 };
 use crate::palette::{self, Rgb, TrayTheme, blend};
 use crate::pulse::{self, Frame, Trace};
@@ -173,6 +173,8 @@ enum Target {
     Chip(Provider),
     /// Turns a provider's scheduled refreshes on or off.
     AutoRefresh(Provider),
+    /// Cycles the usage window a provider's tray circle shows.
+    TrayWindow(Provider),
     Reset(Provider),
     /// The percentage of a provider's nth usage window.
     Percent(Provider, usize),
@@ -367,6 +369,11 @@ unsafe extern "system" fn dashboard_proc(
                         unsafe {
                             let _ = InvalidateRect(Some(hwnd), None, false);
                         };
+                    }
+                    Some(Target::TrayWindow(provider)) => {
+                        if let Err(error) = state.cycle_tray_window(provider) {
+                            diagnostics::event("ERROR", &error);
+                        }
                     }
                     Some(target @ (Target::Percent(..) | Target::ResetTime(..))) => {
                         let mut view = window.view.get();
@@ -721,6 +728,7 @@ unsafe fn update_tray_icons(hwnd: HWND, state: &SharedState) {
             let (icon, tooltip) = create_usage_icon_and_tip(
                 state.snapshot(provider),
                 state.service_status(provider),
+                state.tray_window_choice(provider),
                 state.tray_theme(),
             );
             let data = notification_data(hwnd, index as u32 + 1, icon, &tooltip);
@@ -788,10 +796,11 @@ fn notification_data(hwnd: HWND, id: u32, icon: HICON, tooltip: &str) -> NOTIFYI
 fn create_usage_icon_and_tip(
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
+    tray_window: TrayWindow,
     theme: TrayTheme,
 ) -> (HICON, String) {
     let now = now_unix();
-    let displayed = snapshot.displayed_window(now);
+    let displayed = snapshot.displayed_window(tray_window, now);
     let text = displayed
         .map(|window| format!("{:.0}", window.used_percent))
         .unwrap_or_else(|| "--".to_string());
@@ -1238,6 +1247,7 @@ fn render_dashboard(dc: HDC, client: RECT, hwnd: HWND, state: &SharedState) -> b
             state.snapshot(provider),
             state.service_status(provider),
             state.is_auto_refresh(provider),
+            state.tray_window_choice(provider),
             metrics.provider_top(provider),
             layout,
             view,
@@ -1307,6 +1317,7 @@ fn paint_provider(
     snapshot: ProviderSnapshot,
     service_status: ServiceStatus,
     auto_refresh: bool,
+    tray_window: TrayWindow,
     top: i32,
     layout: Layout,
     view: View,
@@ -1352,7 +1363,7 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(dot_left + 11, 230),
+            header_rect(dot_left + 11, 210),
             service_status.label(),
             Font::regular(11),
             layout.colors().muted_text,
@@ -1363,13 +1374,28 @@ fn paint_provider(
         draw_text(
             dc,
             layout,
-            header_rect(230, CARD_RIGHT - 22),
+            header_rect(210, CARD_RIGHT - 50),
             &snapshot.freshness_label(now),
             Font::regular(11),
             layout.colors().dim_text,
             DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
         );
     }
+    let tray_rect = header_rect(CARD_RIGHT - 48, CARD_RIGHT - 20);
+    targets.push((Target::TrayWindow(provider), tray_rect));
+    draw_text(
+        dc,
+        layout,
+        tray_rect,
+        tray_window.label(),
+        Font::bold(11),
+        if view.hover == Some(Target::TrayWindow(provider)) {
+            layout.colors().text
+        } else {
+            provider_accent(provider, layout)
+        },
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
     let toggle_rect = header_rect(CARD_RIGHT - 18, CARD_RIGHT);
     targets.push((Target::AutoRefresh(provider), toggle_rect));
     draw_auto_refresh_toggle(
